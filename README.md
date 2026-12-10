@@ -10,7 +10,7 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
 ## 하는 일
 
 ### 창 · 트레이 · 단축키 UX
-- **즉반 토글 단축키 (기본 `Alt+K`)**: 어느 창에서든 `Alt+K` 한 번으로 메인창과 열려 있던 채팅창을 한꺼번에 숨기고, 다시 누르면 원래 Z-order와 포커스 그대로 복원합니다.
+- **즉반 토글 단축키 (기본 `Alt+K`, 변경 가능)**: 어느 창에서든 단축키 한 번으로 메인창과 열려 있던 채팅창을 한꺼번에 숨기고, 다시 누르면 원래 Z-order와 포커스 그대로 복원합니다. 트레이 우클릭 → **`단축키 변경`**에서 프리셋(`Alt+K`, ``Alt+` ``, `Alt+Q` 등)이나 **`직접 키 입력...`**으로 재시작 없이 바로 바꾸고 `config.json`에 자동 저장할 수 있습니다.
 - **커스텀 프록시 트레이 아이콘 (`tray.ico`)**:
   - 좌클릭: 메인창 + 채팅창 일괄 토글 (`tray_toggle_chats`)
   - 우클릭: 주요 옵션 실시간 토글 및 재시작/종료 메뉴 (Explorer 재시작 시 자동 복구)
@@ -91,7 +91,7 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
 | `tray_icon_enabled` | `true` | 커스텀 프록시 트레이 아이콘 사용 |
 | `tray_icon_path` | `"tray.ico"` | 트레이 아이콘 경로 (상대 경로는 `KakaoLight.exe` 폴더 기준) |
 | `tray_toggle_chats` | `true` | 토글 시 열려 있던 채팅창도 함께 숨김/복원 (Z-order 유지) |
-| `toggle_hotkey` | `"Alt+K"` | 전역 토글 단축키 (`""`이면 비활성화) |
+| `toggle_hotkey` | `"Alt+K"` | 전역 토글 단축키 (트레이 우클릭 `단축키 변경`으로 실시간 변경·저장 가능, `""`이면 비활성화) |
 | `start_hidden` | `true` | 로그인 상태에서 시작 시 트레이로 숨겨 기동 |
 | `solo_chat_on_notify` | `true` | 알림 클릭으로 채팅창 열 때 메인창 자동 팝업 억제 |
 | `minimize_to_tray` | `true` | 메인창 최소화 시 트레이로 숨김 |

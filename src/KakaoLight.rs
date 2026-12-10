@@ -33,7 +33,7 @@ type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
 
-const VERSION_STR: &str = "2.3.5";
+const VERSION_STR: &str = "2.4.0";
 
 const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
@@ -72,6 +72,7 @@ const ERROR_ALREADY_EXISTS: DWORD = 183;
 
 const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 const DWMWA_EXTENDED_FRAME_BOUNDS: DWORD = 9;
+const DWMWA_USE_IMMERSIVE_DARK_MODE: DWORD = 20;
 const GWL_STYLE: i32 = -16;
 const GWL_EXSTYLE: i32 = -20;
 
@@ -79,6 +80,8 @@ const WS_POPUP: DWORD = 0x8000_0000;
 const WS_CHILD: DWORD = 0x4000_0000;
 const WS_CLIPSIBLINGS: DWORD = 0x0400_0000;
 const WS_CAPTION: DWORD = 0x00C0_0000;
+const WS_SYSMENU: DWORD = 0x0008_0000;
+const WS_BORDER: DWORD = 0x0080_0000;
 const WS_EX_TOPMOST: DWORD = 0x0000_0008;
 const WS_EX_TOOLWINDOW: DWORD = 0x0000_0080;
 const WS_EX_NOACTIVATE: DWORD = 0x0800_0000;
@@ -104,6 +107,14 @@ const WM_SETTINGCHANGE: UINT = 0x001A;
 const WM_SETCURSOR: UINT = 0x0020;
 const WM_MOUSEACTIVATE: UINT = 0x0021;
 const WM_NCLBUTTONDOWN: UINT = 0x00A1;
+const WM_KEYDOWN: UINT = 0x0100;
+const WM_KEYUP: UINT = 0x0101;
+const WM_CHAR: UINT = 0x0102;
+const WM_SYSKEYDOWN: UINT = 0x0104;
+const WM_SYSKEYUP: UINT = 0x0105;
+const WM_SYSCHAR: UINT = 0x0106;
+const WM_SYSCOMMAND: UINT = 0x0112;
+const SC_KEYMENU: WPARAM = 0xF100;
 const WM_LBUTTONDOWN: UINT = 0x0201;
 const WM_LBUTTONUP: UINT = 0x0202;
 const WM_LBUTTONDBLCLK: UINT = 0x0203;
@@ -136,6 +147,8 @@ const NIF_TIP: UINT = 0x0000_0004;
 const NIF_STATE: UINT = 0x0000_0008;
 const NIS_HIDDEN: DWORD = 0x0000_0001;
 
+const SM_CXSCREEN: i32 = 0;
+const SM_CYSCREEN: i32 = 1;
 const SM_CXSMICON: i32 = 49;
 const SM_CYSMICON: i32 = 50;
 const IMAGE_ICON: UINT = 1;
@@ -145,11 +158,21 @@ const IDI_APPLICATION: usize = 32512;
 const MF_STRING: UINT = 0x0000;
 const MF_UNCHECKED: UINT = 0x0000;
 const MF_CHECKED: UINT = 0x0008;
+const MF_POPUP: UINT = 0x0010;
 const MF_SEPARATOR: UINT = 0x0800;
 const TPM_RIGHTBUTTON: UINT = 0x0002;
 const TPM_BOTTOMALIGN: UINT = 0x0020;
 const TPM_NONOTIFY: UINT = 0x0080;
 const TPM_RETURNCMD: UINT = 0x0100;
+const MB_OK: UINT = 0x0000_0000;
+const MB_ICONWARNING: UINT = 0x0000_0030;
+const MB_TOPMOST: UINT = 0x0004_0000;
+const DT_CENTER: UINT = 0x0000_0001;
+const DT_VCENTER: UINT = 0x0000_0004;
+const DT_WORDBREAK: UINT = 0x0000_0010;
+const DT_SINGLELINE: UINT = 0x0000_0020;
+const TRANSPARENT: i32 = 1;
+const MAPVK_VSC_TO_VK: UINT = 1;
 
 const HTCLIENT: isize = 1;
 const HTLEFT: isize = 10;
@@ -365,6 +388,7 @@ extern "system" {
 #[link(name = "dwmapi")]
 extern "system" {
     fn DwmGetWindowAttribute(hwnd: HWND, attr: DWORD, pv: *mut c_void, cb: DWORD) -> LONG;
+    fn DwmSetWindowAttribute(hwnd: HWND, attr: DWORD, pv: *const c_void, cb: DWORD) -> LONG;
 }
 
 #[link(name = "gdi32")]
@@ -379,6 +403,24 @@ extern "system" {
     fn SelectObject(hdc: HDC, obj: HANDLE) -> HANDLE;
     fn CreateDIBSection(hdc: HDC, pbmi: *const BITMAPINFO, usage: UINT, ppv_bits: *mut *mut c_void, h_section: HANDLE, offset: DWORD) -> HANDLE;
     fn BitBlt(hdc_dest: HDC, x: i32, y: i32, cx: i32, cy: i32, hdc_src: HDC, x1: i32, y1: i32, rop: DWORD) -> BOOL;
+    fn SetBkMode(hdc: HDC, mode: i32) -> i32;
+    fn SetTextColor(hdc: HDC, color: DWORD) -> DWORD;
+    fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: DWORD,
+        underline: DWORD,
+        strikeout: DWORD,
+        charset: DWORD,
+        out_prec: DWORD,
+        clip_prec: DWORD,
+        quality: DWORD,
+        pitch_and_family: DWORD,
+        face_name: *const u16,
+    ) -> HANDLE;
 }
 
 #[link(name = "user32")]
@@ -424,6 +466,11 @@ extern "system" {
     fn FlashWindowEx(pfwi: *const FLASHWINFO) -> BOOL;
     fn RegisterHotKey(hwnd: HWND, id: i32, fs_modifiers: UINT, vk: UINT) -> BOOL;
     fn UnregisterHotKey(hwnd: HWND, id: i32) -> BOOL;
+    fn GetKeyState(n_virt_key: i32) -> i16;
+    fn MapVirtualKeyW(u_code: UINT, u_map_type: UINT) -> UINT;
+    fn MessageBoxW(hwnd: HWND, text: *const u16, caption: *const u16, utype: UINT) -> i32;
+    fn DrawTextW(hdc: HDC, text: *const u16, cch: i32, rc: *mut RECT, format: UINT) -> i32;
+    fn FrameRect(hdc: HDC, rc: *const RECT, brush: HBRUSH) -> i32;
     fn CreatePopupMenu() -> HANDLE;
     fn AppendMenuW(hmenu: HANDLE, flags: UINT, id_new_item: usize, new_item: *const u16) -> BOOL;
     fn SetMenuDefaultItem(hmenu: HANDLE, item: UINT, by_pos: UINT) -> BOOL;
@@ -775,6 +822,51 @@ fn load_config(base_dir: &Path) -> Config {
         if let Some(v) = m.get("clean_webview2_bloat") { cfg.clean_webview2_bloat = v == "true"; }
     }
     cfg
+}
+
+fn save_config_string_field(base_dir: &Path, key: &str, value: &str) {
+    let p = base_dir.join("config.json");
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    let key_pat = format!("\"{}\"", key);
+
+    let new_content = if let Ok(existing) = fs::read_to_string(&p) {
+        let eol = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+        let clean = existing.trim_start_matches('\u{FEFF}');
+        let mut lines: Vec<String> = clean.lines().map(|l| l.to_string()).collect();
+        let mut replaced = false;
+        for line in &mut lines {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with(&key_pat) && trimmed[key_pat.len()..].trim_start().starts_with(':') {
+                let indent_len = line.len() - trimmed.len();
+                let indent = &line[..indent_len];
+                let trailing_comma = if line.trim_end().ends_with(',') { "," } else { "" };
+                *line = format!("{}\"{}\": \"{}\"{}", indent, key, escaped, trailing_comma);
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            if let Some(close_idx) = lines.iter().rposition(|l| l.trim() == "}") {
+                for prev in lines[..close_idx].iter_mut().rev() {
+                    let t = prev.trim();
+                    if !t.is_empty() && t != "{" {
+                        if !t.ends_with(',') {
+                            prev.push(',');
+                        }
+                        break;
+                    }
+                }
+                lines.insert(close_idx, format!("  \"{}\": \"{}\"", key, escaped));
+            } else {
+                lines.push(format!("  \"{}\": \"{}\"", key, escaped));
+            }
+        }
+        lines.join(eol) + eol
+    } else {
+        format!("{{\n  \"{}\": \"{}\"\n}}\n", key, escaped)
+    };
+
+    let _ = fs::write(&p, new_content);
 }
 
 fn log_line(base_dir: &Path, msg: &str) {
@@ -2787,11 +2879,30 @@ const IDM_TOGGLE_MIN_TRAY: u32 = 1009;
 const IDM_TOGGLE_NO_FLASH: u32 = 1010;
 const IDM_TOGGLE_HIDE_ORIG_TRAY: u32 = 1011;
 const IDM_TOGGLE_HOTKEY: u32 = 1012;
+const IDM_HOTKEY_CUSTOM: u32 = 1020;
+const IDM_HOTKEY_DISABLE: u32 = 1021;
+const IDM_HOTKEY_PRESET_BASE: u32 = 1100;
+
+const HOTKEY_PRESETS: [&str; 12] = [
+    "Alt+K",
+    "Alt+`",
+    "Alt+Q",
+    "Alt+W",
+    "Alt+T",
+    "Alt+C",
+    "Alt+X",
+    "Alt+Z",
+    "Alt+1",
+    "Alt+2",
+    "Alt+F1",
+    "Alt+F2",
+];
 
 static TASKBAR_CREATED_MSG: AtomicUsize = AtomicUsize::new(0);
 static SHELL_HOOK_MSG: AtomicUsize = AtomicUsize::new(0);
 static SHELL_HOOK_KAKAO_PID: AtomicUsize = AtomicUsize::new(0);
 static SUPPRESS_FLASH_ENABLED: AtomicBool = AtomicBool::new(true);
+static HOTKEY_CAPTURE_OPEN: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static TRAY_PENDING_ACTION: Cell<u32> = Cell::new(TRAY_ACTION_NONE);
@@ -2835,6 +2946,9 @@ extern "system" fn tray_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: 
         return 0;
     }
     if msg == WM_APP_TRAY {
+        if HOTKEY_CAPTURE_OPEN.load(Ordering::Acquire) {
+            return 0;
+        }
         let ev = (lparam as usize & 0xFFFF) as UINT;
         if ev == WM_LBUTTONUP {
             // Preserve the taskbar click's foreground activation right immediately
@@ -2892,7 +3006,27 @@ fn parse_hotkey_spec(spec: &str) -> Option<(UINT, UINT)> {
             "space" => vk = 0x20,
             "tab" => vk = 0x09,
             "esc" | "escape" => vk = 0x1B,
+            "ins" | "insert" => vk = 0x2D,
+            "del" | "delete" => vk = 0x2E,
+            "home" => vk = 0x24,
+            "end" => vk = 0x23,
+            "pgup" | "pageup" => vk = 0x21,
+            "pgdn" | "pagedown" => vk = 0x22,
+            "up" => vk = 0x26,
+            "down" => vk = 0x28,
+            "left" => vk = 0x25,
+            "right" => vk = 0x27,
             "`" | "grave" | "tilde" => vk = 0xC0,
+            "-" | "minus" => vk = 0xBD,
+            "=" | "equal" => vk = 0xBB,
+            "[" | "lbracket" => vk = 0xDB,
+            "]" | "rbracket" => vk = 0xDD,
+            "\\" | "backslash" => vk = 0xDC,
+            ";" | "semicolon" => vk = 0xBA,
+            "'" | "quote" => vk = 0xDE,
+            "," | "comma" => vk = 0xBC,
+            "." | "period" => vk = 0xBE,
+            "/" | "slash" => vk = 0xBF,
             _ => {
                 if tok.len() == 1 {
                     let b = tok.as_bytes()[0];
@@ -2916,6 +3050,385 @@ fn parse_hotkey_spec(spec: &str) -> Option<(UINT, UINT)> {
     } else {
         None
     }
+}
+
+fn vk_to_key_name(vk: UINT) -> Option<String> {
+    if (0x41..=0x5A).contains(&vk) || (0x30..=0x39).contains(&vk) {
+        return Some((vk as u8 as char).to_string());
+    }
+    if (0x70..=0x87).contains(&vk) {
+        return Some(format!("F{}", vk - 0x6F));
+    }
+    let s = match vk {
+        0x20 => "Space",
+        0x09 => "Tab",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0x24 => "Home",
+        0x23 => "End",
+        0x21 => "PageUp",
+        0x22 => "PageDown",
+        0x26 => "Up",
+        0x28 => "Down",
+        0x25 => "Left",
+        0x27 => "Right",
+        0xC0 => "`",
+        0xBD => "-",
+        0xBB => "=",
+        0xDB => "[",
+        0xDD => "]",
+        0xDC => "\\",
+        0xBA => ";",
+        0xDE => "'",
+        0xBC => ",",
+        0xBE => ".",
+        0xBF => "/",
+        _ => return None,
+    };
+    Some(s.to_string())
+}
+
+fn format_hotkey_spec(mods: UINT, vk: UINT) -> Option<String> {
+    let key = vk_to_key_name(vk)?;
+    let mut parts: Vec<&str> = Vec::with_capacity(5);
+    if (mods & MOD_CONTROL) != 0 { parts.push("Ctrl"); }
+    if (mods & MOD_ALT) != 0 { parts.push("Alt"); }
+    if (mods & MOD_SHIFT) != 0 { parts.push("Shift"); }
+    if (mods & MOD_WIN) != 0 { parts.push("Win"); }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.push(&key);
+    Some(parts.join("+"))
+}
+
+fn is_modifier_vk(vk: UINT) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
+fn is_reserved_system_hotkey(mods: UINT, vk: UINT) -> bool {
+    let m = mods & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN);
+    (m == MOD_ALT && matches!(vk, 0x73 | 0x09 | 0x1B | 0x20))
+        || (m == (MOD_CONTROL | MOD_ALT) && vk == 0x2E)
+        || (m == MOD_WIN && vk == 0x4C)
+}
+
+fn current_modifier_mask() -> UINT {
+    let mut mods: UINT = 0;
+    unsafe {
+        if GetKeyState(0x12) < 0 { mods |= MOD_ALT; }
+        if GetKeyState(0x11) < 0 { mods |= MOD_CONTROL; }
+        if GetKeyState(0x10) < 0 { mods |= MOD_SHIFT; }
+        if GetKeyState(0x5B) < 0 || GetKeyState(0x5C) < 0 { mods |= MOD_WIN; }
+    }
+    mods
+}
+
+struct HotkeyDlgState {
+    tray_hwnd: HWND,
+    dark: bool,
+    preview: String,
+    status: String,
+    is_error: bool,
+    done: bool,
+    chosen: Option<(String, UINT, UINT)>,
+}
+
+thread_local! {
+    static HOTKEY_DLG_STATE: std::cell::RefCell<HotkeyDlgState> = std::cell::RefCell::new(HotkeyDlgState {
+        tray_hwnd: ptr::null_mut(),
+        dark: true,
+        preview: String::new(),
+        status: String::new(),
+        is_error: false,
+        done: false,
+        chosen: None,
+    });
+}
+
+extern "system" fn hotkey_capture_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_SYSCOMMAND => {
+            if (wparam & 0xFFF0) == SC_KEYMENU {
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CHAR | WM_SYSCHAR => 0,
+        WM_KEYUP | WM_SYSKEYUP => {
+            let mods = current_modifier_mask();
+            let preview = if mods != 0 {
+                let mut parts: Vec<&str> = Vec::new();
+                if (mods & MOD_CONTROL) != 0 { parts.push("Ctrl"); }
+                if (mods & MOD_ALT) != 0 { parts.push("Alt"); }
+                if (mods & MOD_SHIFT) != 0 { parts.push("Shift"); }
+                if (mods & MOD_WIN) != 0 { parts.push("Win"); }
+                format!("{} + ...", parts.join("+"))
+            } else {
+                "단축키를 누르세요 (예: Alt+K)".to_string()
+            };
+            HOTKEY_DLG_STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if !st.done {
+                    st.preview = preview;
+                }
+            });
+            unsafe { InvalidateRect(hwnd, ptr::null(), 0); }
+            0
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let mut vk = wparam as UINT;
+            if vk == 0xE5 {
+                let sc = ((lparam >> 16) & 0xFF) as UINT;
+                vk = unsafe { MapVirtualKeyW(sc, MAPVK_VSC_TO_VK) };
+            }
+            let mods = current_modifier_mask();
+            if vk == 0x1B && mods == 0 {
+                HOTKEY_DLG_STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.done = true;
+                    st.chosen = None;
+                });
+                unsafe { DestroyWindow(hwnd); }
+                return 0;
+            }
+            if is_modifier_vk(vk) {
+                let mut parts: Vec<&str> = Vec::new();
+                if (mods & MOD_CONTROL) != 0 { parts.push("Ctrl"); }
+                if (mods & MOD_ALT) != 0 { parts.push("Alt"); }
+                if (mods & MOD_SHIFT) != 0 { parts.push("Shift"); }
+                if (mods & MOD_WIN) != 0 { parts.push("Win"); }
+                let preview = if parts.is_empty() {
+                    "단축키를 누르세요 (예: Alt+K)".to_string()
+                } else {
+                    format!("{} + ...", parts.join("+"))
+                };
+                HOTKEY_DLG_STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.preview = preview;
+                    st.is_error = false;
+                });
+                unsafe { InvalidateRect(hwnd, ptr::null(), 0); }
+                return 0;
+            }
+            if mods == 0 {
+                HOTKEY_DLG_STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.status = "Alt / Ctrl / Shift / Win 조합키와 함께 눌러주세요. (ESC: 취소)".to_string();
+                    st.is_error = true;
+                });
+                unsafe { InvalidateRect(hwnd, ptr::null(), 0); }
+                return 0;
+            }
+            if is_reserved_system_hotkey(mods, vk) {
+                HOTKEY_DLG_STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.status = "Windows 시스템 예약 키는 사용할 수 없습니다. 다른 키를 눌러주세요.".to_string();
+                    st.is_error = true;
+                });
+                unsafe { InvalidateRect(hwnd, ptr::null(), 0); }
+                return 0;
+            }
+            let spec = match format_hotkey_spec(mods, vk) {
+                Some(v) => v,
+                None => {
+                    HOTKEY_DLG_STATE.with(|s| {
+                        let mut st = s.borrow_mut();
+                        st.status = "지원하지 않는 키입니다. 영문/숫자/F1~F12/기호 키를 눌러주세요.".to_string();
+                        st.is_error = true;
+                    });
+                    unsafe { InvalidateRect(hwnd, ptr::null(), 0); }
+                    return 0;
+                }
+            };
+            let tray_hwnd = HOTKEY_DLG_STATE.with(|s| s.borrow().tray_hwnd);
+            let reg_mods = mods | MOD_NOREPEAT;
+            let ok = unsafe { RegisterHotKey(tray_hwnd, HOTKEY_ID_TOGGLE, reg_mods, vk) } != 0;
+            if ok {
+                HOTKEY_DLG_STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.done = true;
+                    st.chosen = Some((spec, reg_mods, vk));
+                });
+                unsafe { DestroyWindow(hwnd); }
+            } else {
+                HOTKEY_DLG_STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.preview = spec.clone();
+                    st.status = format!("'{}' 는 다른 앱에서 이미 사용 중입니다. 다른 키를 눌러주세요.", spec);
+                    st.is_error = true;
+                });
+                unsafe { InvalidateRect(hwnd, ptr::null(), 0); }
+            }
+            0
+        }
+        WM_CLOSE => {
+            HOTKEY_DLG_STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.done = true;
+                st.chosen = None;
+            });
+            unsafe { DestroyWindow(hwnd); }
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let (dark, preview, status, is_error) = HOTKEY_DLG_STATE.with(|s| {
+                let st = s.borrow();
+                (st.dark, st.preview.clone(), st.status.clone(), st.is_error)
+            });
+            unsafe {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                GetClientRect(hwnd, &mut rc);
+                let dpi = GetDpiForWindow(hwnd);
+                let scale = if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 };
+                let s = |v: i32| (v as f64 * scale).round() as i32;
+
+                let (bg_col, box_col, border_col, fg_col, sub_col, err_col) = if dark {
+                    (rgb(32, 32, 32), rgb(45, 45, 45), rgb(78, 78, 78), rgb(245, 245, 245), rgb(176, 176, 176), rgb(255, 138, 101))
+                } else {
+                    (rgb(249, 249, 249), rgb(255, 255, 255), rgb(208, 208, 208), rgb(26, 26, 26), rgb(96, 96, 96), rgb(198, 40, 40))
+                };
+                let b_bg = CreateSolidBrush(bg_col);
+                FillRect(hdc, &rc, b_bg);
+                DeleteObject(b_bg);
+
+                let box_rc = RECT {
+                    left: s(22),
+                    top: s(20),
+                    right: rc.right - s(22),
+                    bottom: s(78),
+                };
+                let b_box = CreateSolidBrush(box_col);
+                let b_brd = CreateSolidBrush(border_col);
+                FillRect(hdc, &box_rc, b_box);
+                FrameRect(hdc, &box_rc, b_brd);
+                DeleteObject(b_box);
+                DeleteObject(b_brd);
+
+                SetBkMode(hdc, TRANSPARENT);
+                let font_face = to_wide("Malgun Gothic");
+                let f_big = CreateFontW(-s(18), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, font_face.as_ptr());
+                let f_sub = CreateFontW(-s(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, font_face.as_ptr());
+
+                let old_f = SelectObject(hdc, f_big);
+                SetTextColor(hdc, fg_col);
+                let mut tr_big = box_rc;
+                let w_prev = to_wide(&preview);
+                DrawTextW(hdc, w_prev.as_ptr(), -1, &mut tr_big, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+                SelectObject(hdc, f_sub);
+                SetTextColor(hdc, if is_error { err_col } else { sub_col });
+                let mut tr_sub = RECT {
+                    left: s(20),
+                    top: s(90),
+                    right: rc.right - s(20),
+                    bottom: rc.bottom - s(14),
+                };
+                let w_stat = to_wide(&status);
+                DrawTextW(hdc, w_stat.as_ptr(), -1, &mut tr_sub, DT_CENTER | DT_WORDBREAK);
+
+                SelectObject(hdc, old_f);
+                DeleteObject(f_big);
+                DeleteObject(f_sub);
+                EndPaint(hwnd, &ps);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn capture_hotkey_dialog(tray_hwnd: HWND, current_spec: &str) -> Option<(String, UINT, UINT)> {
+    HOTKEY_CAPTURE_OPEN.store(true, Ordering::Release);
+    let dark = is_windows_dark_mode();
+    HOTKEY_DLG_STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.tray_hwnd = tray_hwnd;
+        st.dark = dark;
+        st.preview = if current_spec.is_empty() {
+            "단축키를 누르세요 (예: Alt+K)".to_string()
+        } else {
+            format!("현재: {}", current_spec)
+        };
+        st.status = "원하는 조합키(예: Alt+Q, Alt+`, Ctrl+Shift+K)를 누르세요.\n취소하려면 ESC를 누르세요.".to_string();
+        st.is_error = false;
+        st.done = false;
+        st.chosen = None;
+    });
+
+    unsafe {
+        let hinst = GetModuleHandleW(ptr::null());
+        let cls = to_wide("KakaoLightHotkeyDlg");
+        let wc = WNDCLASSEXW {
+            cb_size: std::mem::size_of::<WNDCLASSEXW>() as UINT,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfn_wnd_proc: hotkey_capture_wnd_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: hinst,
+            h_icon: ptr::null_mut(),
+            h_cursor: LoadCursorW(ptr::null_mut(), IDC_ARROW as *const u16),
+            hbr_background: ptr::null_mut(),
+            lpsz_menu_name: ptr::null(),
+            lpsz_class_name: cls.as_ptr(),
+            h_icon_sm: ptr::null_mut(),
+        };
+        RegisterClassExW(&wc);
+
+        let title = to_wide("KakaoLight - 전역 단축키 설정");
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+        let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+        let w = 420;
+        let h = 180;
+        let dlg = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            cls.as_ptr(),
+            title.as_ptr(),
+            WS_CAPTION | WS_SYSMENU | WS_BORDER,
+            (sw - w) / 2,
+            (sh - h) / 2,
+            w,
+            h,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null_mut(),
+        );
+        if dlg.is_null() {
+            HOTKEY_CAPTURE_OPEN.store(false, Ordering::Release);
+            return None;
+        }
+        let dpi = GetDpiForWindow(dlg);
+        let scale = if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 };
+        let rw = (400.0 * scale).round() as i32;
+        let rh = (176.0 * scale).round() as i32;
+        if dark {
+            let dark_on: BOOL = 1;
+            DwmSetWindowAttribute(dlg, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_on as *const BOOL as *const c_void, 4);
+        }
+        SetWindowPos(dlg, HWND_TOPMOST, (sw - rw) / 2, (sh - rh) / 2, rw, rh, SWP_SHOWWINDOW);
+        SetForegroundWindow(dlg);
+        SetActiveWindow(dlg);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while !HOTKEY_DLG_STATE.with(|s| s.borrow().done) && IsWindow(dlg) != 0 {
+            if GetMessageW(&mut msg, ptr::null_mut(), 0, 0) <= 0 {
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if IsWindow(dlg) != 0 {
+            DestroyWindow(dlg);
+        }
+    }
+
+    HOTKEY_CAPTURE_OPEN.store(false, Ordering::Release);
+    TRAY_PENDING_ACTION.with(|c| c.set(TRAY_ACTION_NONE));
+    HOTKEY_DLG_STATE.with(|s| s.borrow_mut().chosen.take())
 }
 
 struct TrayIcon {
@@ -3030,6 +3543,82 @@ impl TrayIcon {
                 self.hotkey_registered = false;
             }
             false
+        }
+    }
+
+    fn change_hotkey(&mut self, base_dir: &Path, new_spec: &str) -> bool {
+        let trimmed = new_spec.trim();
+        let was_reg = self.hotkey_registered;
+        let old_parsed = self.hotkey_parsed;
+        let old_spec = self.hotkey_spec.clone();
+
+        if trimmed.is_empty() {
+            if was_reg {
+                unsafe { UnregisterHotKey(self.hwnd, HOTKEY_ID_TOGGLE); }
+            }
+            self.hotkey_registered = false;
+            self.hotkey_spec.clear();
+            self.hotkey_parsed = None;
+            save_config_string_field(base_dir, "toggle_hotkey", "");
+            log_line(base_dir, "Disabled global toggle hotkey via tray menu");
+            return true;
+        }
+
+        let (mods, vk) = match parse_hotkey_spec(trimmed) {
+            Some(p) => p,
+            None => return false,
+        };
+        if was_reg {
+            unsafe { UnregisterHotKey(self.hwnd, HOTKEY_ID_TOGGLE); }
+            self.hotkey_registered = false;
+        }
+        if unsafe { RegisterHotKey(self.hwnd, HOTKEY_ID_TOGGLE, mods, vk) } != 0 {
+            let norm = format_hotkey_spec(mods, vk).unwrap_or_else(|| trimmed.to_string());
+            self.hotkey_registered = true;
+            self.hotkey_spec = norm.clone();
+            self.hotkey_parsed = Some((mods, vk));
+            save_config_string_field(base_dir, "toggle_hotkey", &norm);
+            log_line(base_dir, &format!("Changed global toggle hotkey -> {}", norm));
+            true
+        } else {
+            if was_reg {
+                if let Some((om, ov)) = old_parsed {
+                    if unsafe { RegisterHotKey(self.hwnd, HOTKEY_ID_TOGGLE, om, ov) } != 0 {
+                        self.hotkey_registered = true;
+                    }
+                }
+            }
+            let msg = if old_spec.is_empty() {
+                format!("'{}' 단축키는 이미 다른 프로그램에서 사용 중입니다.", trimmed)
+            } else {
+                format!("'{}' 단축키는 이미 다른 프로그램에서 사용 중입니다.\n기존 단축키({})를 유지합니다.", trimmed, old_spec)
+            };
+            let w_msg = to_wide(&msg);
+            let w_cap = to_wide("KakaoLight - 단축키 충돌");
+            unsafe { MessageBoxW(ptr::null_mut(), w_msg.as_ptr(), w_cap.as_ptr(), MB_OK | MB_ICONWARNING | MB_TOPMOST); }
+            false
+        }
+    }
+
+    fn capture_and_set_hotkey(&mut self, base_dir: &Path) {
+        let was_reg = self.hotkey_registered;
+        let old_parsed = self.hotkey_parsed;
+        if was_reg {
+            unsafe { UnregisterHotKey(self.hwnd, HOTKEY_ID_TOGGLE); }
+            self.hotkey_registered = false;
+        }
+        if let Some((spec, mods, vk)) = capture_hotkey_dialog(self.hwnd, &self.hotkey_spec) {
+            self.hotkey_registered = true;
+            self.hotkey_spec = spec.clone();
+            self.hotkey_parsed = Some((mods, vk));
+            save_config_string_field(base_dir, "toggle_hotkey", &spec);
+            log_line(base_dir, &format!("Captured and saved global toggle hotkey -> {}", spec));
+        } else if was_reg {
+            if let Some((om, ov)) = old_parsed {
+                if unsafe { RegisterHotKey(self.hwnd, HOTKEY_ID_TOGGLE, om, ov) } != 0 {
+                    self.hotkey_registered = true;
+                }
+            }
         }
     }
 
@@ -3149,6 +3738,41 @@ impl TrayIcon {
                     IDM_TOGGLE_HOTKEY as usize,
                     w_hotkey.as_ptr(),
                 );
+            }
+            let hsub = CreatePopupMenu();
+            if !hsub.is_null() {
+                for (idx, preset) in HOTKEY_PRESETS.iter().enumerate() {
+                    let is_cur = !self.hotkey_spec.is_empty() && self.hotkey_spec.eq_ignore_ascii_case(preset);
+                    let label = if *preset == "Alt+K" {
+                        format!("{} (기본)", preset)
+                    } else {
+                        (*preset).to_string()
+                    };
+                    let w_item = to_wide(&label);
+                    AppendMenuW(
+                        hsub,
+                        MF_STRING | if is_cur { MF_CHECKED } else { MF_UNCHECKED },
+                        (IDM_HOTKEY_PRESET_BASE + idx as u32) as usize,
+                        w_item.as_ptr(),
+                    );
+                }
+                AppendMenuW(hsub, MF_SEPARATOR, 0, ptr::null());
+                let w_custom = to_wide("직접 키 입력...");
+                AppendMenuW(hsub, MF_STRING, IDM_HOTKEY_CUSTOM as usize, w_custom.as_ptr());
+                AppendMenuW(hsub, MF_SEPARATOR, 0, ptr::null());
+                let w_off = to_wide("단축키 사용 안 함");
+                AppendMenuW(
+                    hsub,
+                    MF_STRING | if self.hotkey_spec.is_empty() { MF_CHECKED } else { MF_UNCHECKED },
+                    IDM_HOTKEY_DISABLE as usize,
+                    w_off.as_ptr(),
+                );
+                let w_sub_lbl = to_wide(if self.hotkey_spec.is_empty() {
+                    "단축키 설정 (없음)"
+                } else {
+                    "단축키 변경"
+                });
+                AppendMenuW(hmenu, MF_POPUP, hsub as usize, w_sub_lbl.as_ptr());
             }
             AppendMenuW(
                 hmenu,
@@ -3860,6 +4484,22 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                             if let Some(ref mut ti) = tray_icon {
                                 let next = !ti.hotkey_registered;
                                 ti.set_hotkey_enabled(next);
+                            }
+                        }
+                        IDM_HOTKEY_CUSTOM => {
+                            if let Some(ref mut ti) = tray_icon {
+                                ti.capture_and_set_hotkey(base_dir);
+                            }
+                        }
+                        IDM_HOTKEY_DISABLE => {
+                            if let Some(ref mut ti) = tray_icon {
+                                ti.change_hotkey(base_dir, "");
+                            }
+                        }
+                        c if c >= IDM_HOTKEY_PRESET_BASE && (c - IDM_HOTKEY_PRESET_BASE) < HOTKEY_PRESETS.len() as u32 => {
+                            let preset = HOTKEY_PRESETS[(c - IDM_HOTKEY_PRESET_BASE) as usize];
+                            if let Some(ref mut ti) = tray_icon {
+                                ti.change_hotkey(base_dir, preset);
                             }
                         }
                         IDM_TOGGLE_COVER => {
