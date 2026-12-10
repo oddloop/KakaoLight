@@ -1,0 +1,24 @@
+# Build outputs
+*.exe
+*.res
+*.pdb
+*.obj
+*.lib
+*.exp
+dist/
+target/
+
+# Local runtime & personal configuration
+config.json
+state.json
+stashed_chats.txt
+kakaolight.log
+kakaolight_doctor.txt
+empty_wv2/
+
+# Backups & local scratch scripts
+*.bak
+*.dmp
+*.zip
+SHA256SUMS.txt
+sync-local.ps1

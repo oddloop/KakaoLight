@@ -1,0 +1,121 @@
+# KakaoLight
+
+> 비공식 서드파티 오픈소스 유틸리티입니다. 주식회사 카카오(Kakao Corp.)와 무관하며, 카카오톡 설치 폴더의 파일을 수정하거나 프로세스에 DLL을 주입하지 않습니다.
+
+Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변조** 상태로 외부에서 가볍게 띄우고, 트레이·창·단축키 UX를 다듬어 주는 단일 실행 파일 도구입니다.  
+외부 Rust 크레이트 없이 **Pure Rust + Win32 FFI**만으로 작성했습니다.
+
+---
+
+## 하는 일
+
+### 창 · 트레이 · 단축키 UX
+- **즉반 토글 단축키 (기본 `Alt+K`)**: 어느 창에서든 `Alt+K` 한 번으로 메인창과 열려 있던 채팅창을 한꺼번에 숨기고, 다시 누르면 원래 Z-order와 포커스 그대로 복원합니다.
+- **커스텀 프록시 트레이 아이콘 (`tray.ico`)**:
+  - 좌클릭: 메인창 + 채팅창 일괄 토글 (`tray_toggle_chats`)
+  - 우클릭: 주요 옵션 실시간 토글 및 재시작/종료 메뉴 (Explorer 재시작 시 자동 복구)
+  - 자체 제작한 미니멀 말풍선 아이콘(`tray.ico`) 포함. 원하는 `.ico`로 바꾼 뒤 우클릭 → `트레이 아이콘 새로고침`으로 바로 교체할 수 있습니다.
+- **원본 카톡 트레이 숨기기 (`hide_original_tray`)**: Win32 `NIS_HIDDEN`으로 중복 아이콘만 깔끔하게 숨깁니다. 우클릭 메뉴에서 언제든 바로 되돌릴 수 있습니다.
+- **조용한 첫 실행 (`start_hidden`)**: 자동 로그인 상태라면 실행 시 창이 불쑥 뜨지 않고 트레이로 조용히 올라갑니다. (로그인/QR 화면은 숨기지 않습니다.)
+- **알림 클릭 시 채팅창만 열기 (`solo_chat_on_notify`)**: 알림을 눌러 개별 채팅방을 열 때 메인창이 같이 따라 뜨는 동작을 억제합니다.
+- **최소화 시 트레이로 이동 (`minimize_to_tray`)**: 메인창을 최소화하면 작업표시줄 대신 트레이로 바로 숨기고, Qt6 네이티브 트레이 메시지(`0x8065`) 동기화로 닫기(`X`) 버튼도 꼬이지 않게 유지합니다.
+- **작업표시줄 깜박임 차단 (`suppress_taskbar_flash`)**: `SHELLHOOK`으로 카카오톡 창의 주황색 깜박임만 선택적으로 끕니다.
+
+### 외부 경량화 & 메모리 관리
+- **Zero-Modification**: 카카오톡 설치 폴더를 단 1바이트도 건드리지 않고 공식 환경변수와 표준 Win32 API만 사용합니다.
+- **mimalloc 3.x 메모리 튜닝**: `MIMALLOC_PAGE_COMMIT_ON_DEMAND`, `MIMALLOC_PURGE_DECOMMITS`, `MIMALLOC_ARENA_RESERVE` 등으로 불필요한 커밋 메모리를 줄입니다.
+- **WebView2 다이어트 모드 (기본)**: GPU 비활성·단일 렌더러·백그라운드 기능 축소 플래그(`webview2_diet_args`)로 호환성(결제/인증/웹 팝업)은 유지하면서 메모리 부담을 줄입니다.
+  - WebView2 자체를 아예 끄고 싶으면 `config.json`에서 `"block_webview2": true`로 두고, 필요할 때만 `--with-webview`로 띄우면 됩니다.
+- **유휴 상태 EcoQoS & 워킹셋 트림 (`idle_trim_enabled`)**: 모든 창이 숨겨진 뒤 45초가 지나면 EcoQoS와 `EmptyWorkingSet`을 적용하고, 창을 다시 열면 WinEvent로 즉시 해제합니다.
+- **중복 실행 지연 제거**: 이미 떠 있는 상태에서 바로가기를 다시 눌러도 재기동 지연 없이 기존 창을 바로 포커스합니다.
+
+---
+
+## 환경
+
+- Windows 10 / 11 (x64)
+- **Qt6 기반 PC 카카오톡** (`KakaoTalkUI.exe`, 최신 64비트 버전)
+- 설치 경로는 자동 탐색합니다 (`%LOCALAPPDATA%\Programs\Kakao\KakaoTalk`, `Program Files`, 레지스트리). 다른 폴더에 설치했다면 `config.json`의 `kakao_exe_path`에 직접 적으면 됩니다.
+
+---
+
+## 사용법
+
+### 포터블로 바로 써보기 (기본, 시스템 변경 없음)
+1. [Releases](../../releases)에서 `KakaoLight-win64.zip`을 받아 원하는 폴더에 풉니다.
+2. 설정을 바꾸고 싶으면 `config.example.json`을 `config.json`으로 복사해 수정합니다.
+3. `KakaoLight.exe`를 실행합니다.
+   - 카카오톡이 꺼져 있으면 경량화 옵션으로 실행하고 워처를 붙입니다.
+   - 이미 켜져 있으면 바로 트레이·단축키 워처만 붙습니다.
+   - 기본 실행만으로는 레지스트리나 바로가기를 건드리지 않습니다.
+
+### 평소처럼 쓰기 (선택: `--install` / `--uninstall`)
+시작 메뉴·바탕화면 바로가기·자동 시작(`Run\Talk`)·`kakaotalk://` 링크까지 자동으로 `KakaoLight.exe`를 거치게 하려면 한 번만 실행해 두면 됩니다.
+
+```powershell
+# 바로가기 / 자동 시작 / URL 프로토콜 연결
+.\KakaoLight.exe --install
+
+# 100% 순정 카카오톡 상태로 원복
+.\KakaoLight.exe --uninstall
+```
+
+카카오톡 업데이트 이후에도 훅을 자동으로 유지하려면 `config.json`에서 `"auto_repair_hooks": true`로 켜두면 됩니다.
+
+---
+
+## CLI 옵션
+
+| 옵션 | 설명 |
+| --- | --- |
+| *(인자 없음)* | 카카오톡 실행 (이미 실행 중이면 포커스 복원 또는 워처 부착) |
+| `--install` | 자동 시작(`Run\Talk`), `kakaotalk://` 프로토콜, 시작 메뉴/바탕화면 바로가기 연결 |
+| `--uninstall` | 모든 훅과 바로가기를 순정 `KakaoTalkUI.exe`로 복구 |
+| `--repair` | 훅/바로가기 조용히 재정비 |
+| `--restart` | 카카오톡을 `WM_CLOSE`로 정상 종료 후 현재 `config.json`으로 재시작 |
+| `--attach` | 실행 중인 `KakaoTalkUI.exe`에 워처/트레이/UX 기능만 부착 |
+| `--with-webview` | `block_webview2: true` 사용 중 WebView2를 임시 허용해 재시작 |
+| `--doctor` | 경로·훅·설정 자가진단 출력 (`kakaolight_doctor.txt` 저장) |
+| `--version`, `-V` | 버전 출력 |
+| `--help`, `-h` | 도움말 출력 |
+
+---
+
+## 주요 설정 (`config.json`)
+
+같은 폴더에 `config.json`이 없으면 아래 기본값으로 동작합니다. 전체 키는 [config.example.json](config.example.json)을 참고하세요.
+
+| 키 | 기본값 | 설명 |
+| --- | --- | --- |
+| `kakao_exe_path` | `""` | 비어 있으면 자동 탐색. 커스텀 경로일 때 `KakaoTalkUI.exe` 또는 설치 폴더 지정 |
+| `tray_icon_enabled` | `true` | 커스텀 프록시 트레이 아이콘 사용 |
+| `tray_icon_path` | `"tray.ico"` | 트레이 아이콘 경로 (상대 경로는 `KakaoLight.exe` 폴더 기준) |
+| `tray_toggle_chats` | `true` | 토글 시 열려 있던 채팅창도 함께 숨김/복원 (Z-order 유지) |
+| `toggle_hotkey` | `"Alt+K"` | 전역 토글 단축키 (`""`이면 비활성화) |
+| `start_hidden` | `true` | 로그인 상태에서 시작 시 트레이로 숨겨 기동 |
+| `solo_chat_on_notify` | `true` | 알림 클릭으로 채팅창 열 때 메인창 자동 팝업 억제 |
+| `minimize_to_tray` | `true` | 메인창 최소화 시 트레이로 숨김 |
+| `suppress_taskbar_flash` | `true` | 카카오톡 창의 작업표시줄 깜박임 차단 |
+| `hide_original_tray` | `true` | 원본 카카오톡 트레이 아이콘 숨김 |
+| `idle_trim_enabled` | `true` | 유휴 상태 EcoQoS + 워킹셋 트림 (기본 45초 대기 / 600초 주기) |
+| `block_webview2` | `false` | `true` 시 WebView2 완전 차단 (필요할 때 `--with-webview` 사용) |
+| `auto_repair_hooks` | `false` | `true` 시 기동·업데이트 시 레지스트리/바로가기 훅 자동 유지 |
+| `clean_webview2_bloat` | `false` | `true` 시 기동 전 WebView2 불필요 캐시 디렉터리 정리 |
+
+---
+
+## 직접 빌드
+
+외부 크레이트가 없어 `rustc`(MSVC 툴체인)와 Windows 10/11 SDK만 있으면 바로 빌드됩니다.
+
+```powershell
+.\build.ps1
+```
+
+빌드가 끝나면 현재 폴더에 `KakaoLight.exe`가 생성됩니다. 릴리스 페이지에는 소스 그대로 빌드한 바이너리와 `SHA256SUMS.txt`를 함께 올립니다.
+
+---
+
+## 라이선스
+
+[MIT License](LICENSE)

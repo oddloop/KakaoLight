@@ -1,0 +1,4472 @@
+#![windows_subsystem = "windows"]
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::env;
+use std::ffi::{c_void, OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+type HANDLE = *mut c_void;
+type HWND = *mut c_void;
+type HKEY = *mut c_void;
+type HINSTANCE = *mut c_void;
+type HDC = *mut c_void;
+type HBRUSH = *mut c_void;
+type HRGN = *mut c_void;
+type HWINEVENTHOOK = *mut c_void;
+type DWORD = u32;
+type UINT = u32;
+type BOOL = i32;
+type LONG = i32;
+type HRESULT = i32;
+type WPARAM = usize;
+type LPARAM = isize;
+type LRESULT = isize;
+
+const VERSION_STR: &str = "2.3.4";
+
+const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
+const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
+
+const PROCESS_QUERY_INFORMATION: DWORD = 0x0400;
+const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
+const PROCESS_SET_INFORMATION: DWORD = 0x0200;
+const PROCESS_SET_QUOTA: DWORD = 0x0100;
+const PROCESS_TERMINATE: DWORD = 0x0001;
+const SYNCHRONIZE: DWORD = 0x0010_0000;
+const WAIT_OBJECT_0: DWORD = 0x0000_0000;
+const QS_ALLINPUT: DWORD = 0x04FF;
+const PM_REMOVE: UINT = 0x0001;
+const TH32CS_SNAPPROCESS: DWORD = 0x0000_0002;
+
+const SW_HIDE: i32 = 0;
+const SW_SHOWNOACTIVATE: i32 = 4;
+const SW_SHOW: i32 = 5;
+const SW_SHOWMINNOACTIVE: i32 = 7;
+const SW_RESTORE: i32 = 9;
+
+const PROCESS_POWER_THROTTLING: i32 = 4;
+const PROCESS_POWER_THROTTLING_CURRENT_VERSION: DWORD = 1;
+const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: DWORD = 0x1;
+
+const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as HKEY;
+const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002usize as HKEY;
+const KEY_READ: DWORD = 0x20019;
+const KEY_WRITE: DWORD = 0x20006;
+const KEY_NOTIFY: DWORD = 0x0010;
+const REG_SZ: DWORD = 1;
+const REG_DWORD: DWORD = 4;
+const REG_NOTIFY_CHANGE_NAME: DWORD = 0x0000_0001;
+const REG_NOTIFY_CHANGE_LAST_SET: DWORD = 0x0000_0004;
+const ERROR_ALREADY_EXISTS: DWORD = 183;
+
+const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+const DWMWA_EXTENDED_FRAME_BOUNDS: DWORD = 9;
+const GWL_STYLE: i32 = -16;
+const GWL_EXSTYLE: i32 = -20;
+
+const WS_POPUP: DWORD = 0x8000_0000;
+const WS_CHILD: DWORD = 0x4000_0000;
+const WS_CLIPSIBLINGS: DWORD = 0x0400_0000;
+const WS_CAPTION: DWORD = 0x00C0_0000;
+const WS_EX_TOPMOST: DWORD = 0x0000_0008;
+const WS_EX_TOOLWINDOW: DWORD = 0x0000_0080;
+const WS_EX_NOACTIVATE: DWORD = 0x0800_0000;
+
+const HWND_TOP: HWND = 0 as HWND;
+const HWND_TOPMOST: HWND = (-1isize) as HWND;
+const HWND_NOTOPMOST: HWND = (-2isize) as HWND;
+const HWND_MESSAGE: HWND = (-3isize) as HWND;
+
+const SWP_NOSIZE: UINT = 0x0001;
+const SWP_NOMOVE: UINT = 0x0002;
+const SWP_NOZORDER: UINT = 0x0004;
+const SWP_NOACTIVATE: UINT = 0x0010;
+const SWP_SHOWWINDOW: UINT = 0x0040;
+
+const WDA_EXCLUDEFROMCAPTURE: DWORD = 0x0000_0011;
+
+const WM_NULL: UINT = 0x0000;
+const WM_PAINT: UINT = 0x000F;
+const WM_CLOSE: UINT = 0x0010;
+const WM_ERASEBKGND: UINT = 0x0014;
+const WM_SETTINGCHANGE: UINT = 0x001A;
+const WM_SETCURSOR: UINT = 0x0020;
+const WM_MOUSEACTIVATE: UINT = 0x0021;
+const WM_NCLBUTTONDOWN: UINT = 0x00A1;
+const WM_LBUTTONDOWN: UINT = 0x0201;
+const WM_LBUTTONUP: UINT = 0x0202;
+const WM_LBUTTONDBLCLK: UINT = 0x0203;
+const WM_RBUTTONDOWN: UINT = 0x0204;
+const WM_RBUTTONUP: UINT = 0x0205;
+const WM_DPICHANGED: UINT = 0x02E0;
+const WM_HOTKEY: UINT = 0x0312;
+const WM_APP_SYNC: UINT = 0x8001;
+const WM_APP_QUIT: UINT = 0x8002;
+const WM_APP_TRAY: UINT = 0x8003;
+const WM_APP_SHOW_FORCE: UINT = 0x8004;
+const QT_NOTIFYICON_MSG: UINT = 0x8065; // Qt 6 QWindowsSystemTrayIcon MYWM_NOTIFYICON (WM_APP + 101)
+const HSHELL_FLASH: DWORD = 0x8006;
+const FLASHW_STOP: DWORD = 0x0000_0000;
+const MOD_ALT: UINT = 0x0001;
+const MOD_CONTROL: UINT = 0x0002;
+const MOD_SHIFT: UINT = 0x0004;
+const MOD_WIN: UINT = 0x0008;
+const MOD_NOREPEAT: UINT = 0x4000;
+const HOTKEY_ID_TOGGLE: i32 = 1;
+const ASFW_ANY: DWORD = 0xFFFF_FFFF;
+const MA_NOACTIVATE: LRESULT = 3;
+
+const NIM_ADD: DWORD = 0x0000_0000;
+const NIM_MODIFY: DWORD = 0x0000_0001;
+const NIM_DELETE: DWORD = 0x0000_0002;
+const NIF_MESSAGE: UINT = 0x0000_0001;
+const NIF_ICON: UINT = 0x0000_0002;
+const NIF_TIP: UINT = 0x0000_0004;
+const NIF_STATE: UINT = 0x0000_0008;
+const NIS_HIDDEN: DWORD = 0x0000_0001;
+
+const SM_CXSMICON: i32 = 49;
+const SM_CYSMICON: i32 = 50;
+const IMAGE_ICON: UINT = 1;
+const LR_LOADFROMFILE: UINT = 0x0010;
+const IDI_APPLICATION: usize = 32512;
+
+const MF_STRING: UINT = 0x0000;
+const MF_UNCHECKED: UINT = 0x0000;
+const MF_CHECKED: UINT = 0x0008;
+const MF_SEPARATOR: UINT = 0x0800;
+const TPM_RIGHTBUTTON: UINT = 0x0002;
+const TPM_BOTTOMALIGN: UINT = 0x0020;
+const TPM_NONOTIFY: UINT = 0x0080;
+const TPM_RETURNCMD: UINT = 0x0100;
+
+const HTCLIENT: isize = 1;
+const HTLEFT: isize = 10;
+const HTRIGHT: isize = 11;
+const HTBOTTOM: isize = 15;
+const HTBOTTOMLEFT: isize = 16;
+const HTBOTTOMRIGHT: isize = 17;
+
+const IDC_ARROW: usize = 32512;
+const IDC_SIZENWSE: usize = 32642;
+const IDC_SIZENESW: usize = 32643;
+const IDC_SIZEWE: usize = 32644;
+const IDC_SIZENS: usize = 32645;
+
+const RGN_OR: i32 = 2;
+const SRCCOPY: DWORD = 0x00CC_0020;
+const BI_RGB: DWORD = 0;
+const DIB_RGB_COLORS: UINT = 0;
+
+const EVENT_SYSTEM_FOREGROUND: DWORD = 0x0003;
+const EVENT_SYSTEM_MOVESIZESTART: DWORD = 0x000A;
+const EVENT_SYSTEM_MOVESIZEEND: DWORD = 0x000B;
+const EVENT_SYSTEM_MINIMIZESTART: DWORD = 0x0016;
+const EVENT_SYSTEM_MINIMIZEEND: DWORD = 0x0017;
+const EVENT_OBJECT_SHOW: DWORD = 0x8002;
+const EVENT_OBJECT_HIDE: DWORD = 0x8003;
+const EVENT_OBJECT_LOCATIONCHANGE: DWORD = 0x800B;
+const WINEVENT_OUTOFCONTEXT: DWORD = 0x0000;
+
+const COINIT_APARTMENTTHREADED: DWORD = 0x2;
+const CLSCTX_INPROC_SERVER: DWORD = 0x1;
+
+static INSTANT_WAKE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GUID {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const CLSID_SHELL_LINK: GUID = GUID {
+    data1: 0x0002_1401,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+const IID_ISHELL_LINK_W: GUID = GUID {
+    data1: 0x0002_14F9,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+const IID_IPERSIST_FILE: GUID = GUID {
+    data1: 0x0000_010B,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RECT {
+    left: LONG,
+    top: LONG,
+    right: LONG,
+    bottom: LONG,
+}
+
+#[repr(C)]
+struct POINT {
+    x: LONG,
+    y: LONG,
+}
+
+#[repr(C)]
+struct MSG {
+    hwnd: HWND,
+    message: UINT,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    time: DWORD,
+    pt: POINT,
+}
+
+#[repr(C)]
+struct PAINTSTRUCT {
+    hdc: HDC,
+    f_erase: BOOL,
+    rc_paint: RECT,
+    f_restore: BOOL,
+    f_inc_update: BOOL,
+    rgb_reserved: [u8; 32],
+}
+
+#[repr(C)]
+struct WNDCLASSEXW {
+    cb_size: UINT,
+    style: UINT,
+    lpfn_wnd_proc: extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: HINSTANCE,
+    h_icon: HANDLE,
+    h_cursor: HANDLE,
+    hbr_background: HBRUSH,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+    h_icon_sm: HANDLE,
+}
+
+#[repr(C)]
+struct BITMAPINFOHEADER {
+    bi_size: DWORD,
+    bi_width: LONG,
+    bi_height: LONG,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: DWORD,
+    bi_size_image: DWORD,
+    bi_x_pels_per_meter: LONG,
+    bi_y_pels_per_meter: LONG,
+    bi_clr_used: DWORD,
+    bi_clr_important: DWORD,
+}
+
+#[repr(C)]
+struct BITMAPINFO {
+    bmi_header: BITMAPINFOHEADER,
+    bmi_colors: [DWORD; 1],
+}
+
+#[repr(C)]
+struct PROCESS_POWER_THROTTLING_STATE {
+    version: DWORD,
+    control_mask: DWORD,
+    state_mask: DWORD,
+}
+
+#[repr(C)]
+struct FLASHWINFO {
+    cb_size: UINT,
+    hwnd: HWND,
+    dw_flags: DWORD,
+    u_count: UINT,
+    dw_timeout: DWORD,
+}
+
+#[repr(C)]
+struct NOTIFYICONDATAW {
+    cb_size: DWORD,
+    hwnd: HWND,
+    u_id: UINT,
+    u_flags: UINT,
+    u_callback_message: UINT,
+    h_icon: HANDLE,
+    sz_tip: [u16; 128],
+    dw_state: DWORD,
+    dw_state_mask: DWORD,
+    sz_info: [u16; 256],
+    u_version: UINT,
+    sz_info_title: [u16; 64],
+    dw_info_flags: DWORD,
+    guid_item: GUID,
+    h_balloon_icon: HANDLE,
+}
+
+#[repr(C)]
+struct PROCESSENTRY32W {
+    dw_size: DWORD,
+    cnt_usage: DWORD,
+    th32_process_id: DWORD,
+    th32_default_heap_id: usize,
+    th32_module_id: DWORD,
+    cnt_threads: DWORD,
+    th32_parent_process_id: DWORD,
+    pc_pri_class_base: LONG,
+    dw_flags: DWORD,
+    sz_exe_file: [u16; 260],
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn AttachConsole(dw_process_id: DWORD) -> BOOL;
+    fn OpenProcess(access: DWORD, inherit: BOOL, pid: DWORD) -> HANDLE;
+    fn CloseHandle(h: HANDLE) -> BOOL;
+    fn WaitForSingleObject(h: HANDLE, ms: DWORD) -> DWORD;
+    fn GetCurrentProcess() -> HANDLE;
+    fn GetCurrentThreadId() -> DWORD;
+    fn GetTickCount64() -> u64;
+    fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
+    fn GetLastError() -> DWORD;
+    fn CreateMutexW(attrs: *const c_void, initial_owner: BOOL, name: *const u16) -> HANDLE;
+    fn CreateEventW(attrs: *const c_void, manual_reset: BOOL, initial_state: BOOL, name: *const u16) -> HANDLE;
+    fn SetEvent(h_event: HANDLE) -> BOOL;
+    fn ResetEvent(h_event: HANDLE) -> BOOL;
+    fn SetProcessInformation(h: HANDLE, info_class: i32, info: *const c_void, info_size: DWORD) -> BOOL;
+    fn CreateToolhelp32Snapshot(flags: DWORD, pid: DWORD) -> HANDLE;
+    fn Process32FirstW(snap: HANDLE, entry: *mut PROCESSENTRY32W) -> BOOL;
+    fn Process32NextW(snap: HANDLE, entry: *mut PROCESSENTRY32W) -> BOOL;
+    fn TerminateProcess(h: HANDLE, exit_code: u32) -> BOOL;
+}
+
+#[link(name = "psapi")]
+extern "system" {
+    fn EmptyWorkingSet(h: HANDLE) -> BOOL;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmGetWindowAttribute(hwnd: HWND, attr: DWORD, pv: *mut c_void, cb: DWORD) -> LONG;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateSolidBrush(color: DWORD) -> HBRUSH;
+    fn DeleteObject(obj: HANDLE) -> BOOL;
+    fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> HRGN;
+    fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> HRGN;
+    fn CombineRgn(dest: HRGN, src1: HRGN, src2: HRGN, mode: i32) -> i32;
+    fn CreateCompatibleDC(hdc: HDC) -> HDC;
+    fn DeleteDC(hdc: HDC) -> BOOL;
+    fn SelectObject(hdc: HDC, obj: HANDLE) -> HANDLE;
+    fn CreateDIBSection(hdc: HDC, pbmi: *const BITMAPINFO, usage: UINT, ppv_bits: *mut *mut c_void, h_section: HANDLE, offset: DWORD) -> HANDLE;
+    fn BitBlt(hdc_dest: HDC, x: i32, y: i32, cx: i32, cy: i32, hdc_src: HDC, x1: i32, y1: i32, rop: DWORD) -> BOOL;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn SetProcessDpiAwarenessContext(value: isize) -> BOOL;
+    fn SetThreadDpiAwarenessContext(value: isize) -> isize;
+    fn GetDpiForWindow(hwnd: HWND) -> UINT;
+    fn EnumWindows(cb: extern "system" fn(HWND, LPARAM) -> BOOL, lparam: LPARAM) -> BOOL;
+    fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut DWORD) -> DWORD;
+    fn IsWindow(hwnd: HWND) -> BOOL;
+    fn IsWindowVisible(hwnd: HWND) -> BOOL;
+    fn IsIconic(hwnd: HWND) -> BOOL;
+    fn IsZoomed(hwnd: HWND) -> BOOL;
+    fn GetWindowLongW(hwnd: HWND, index: i32) -> LONG;
+    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> BOOL;
+    fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> BOOL;
+    fn ScreenToClient(hwnd: HWND, pt: *mut POINT) -> BOOL;
+    fn GetCursorPos(pt: *mut POINT) -> BOOL;
+    fn SetParent(hwnd_child: HWND, hwnd_new_parent: HWND) -> HWND;
+    fn GetParent(hwnd: HWND) -> HWND;
+    fn GetClassNameW(hwnd: HWND, buf: *mut u16, max_count: i32) -> i32;
+    fn GetWindowTextW(hwnd: HWND, buf: *mut u16, max_count: i32) -> i32;
+    fn GetForegroundWindow() -> HWND;
+    fn GetDC(hwnd: HWND) -> HDC;
+    fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+    fn ShowWindow(hwnd: HWND, cmd: i32) -> BOOL;
+    fn SetForegroundWindow(hwnd: HWND) -> BOOL;
+    fn BringWindowToTop(hwnd: HWND) -> BOOL;
+    fn SetActiveWindow(hwnd: HWND) -> HWND;
+    fn AttachThreadInput(id_attach: DWORD, id_attach_to: DWORD, f_attach: BOOL) -> BOOL;
+    fn FindWindowW(class_name: *const u16, window_name: *const u16) -> HWND;
+    fn AllowSetForegroundWindow(dw_process_id: DWORD) -> BOOL;
+    fn ReleaseCapture() -> BOOL;
+    fn GetSystemMetrics(n_index: i32) -> i32;
+    fn LoadImageW(hinst: HINSTANCE, name: *const u16, img_type: UINT, cx: i32, cy: i32, load: UINT) -> HANDLE;
+    fn LoadIconW(hinst: HINSTANCE, icon_name: *const u16) -> HANDLE;
+    fn DestroyIcon(hicon: HANDLE) -> BOOL;
+    fn LoadCursorW(hinst: HINSTANCE, cursor_name: *const u16) -> HANDLE;
+    fn SetCursor(hcursor: HANDLE) -> HANDLE;
+    fn RegisterWindowMessageW(name: *const u16) -> UINT;
+    fn RegisterShellHookWindow(hwnd: HWND) -> BOOL;
+    fn DeregisterShellHookWindow(hwnd: HWND) -> BOOL;
+    fn FlashWindowEx(pfwi: *const FLASHWINFO) -> BOOL;
+    fn RegisterHotKey(hwnd: HWND, id: i32, fs_modifiers: UINT, vk: UINT) -> BOOL;
+    fn UnregisterHotKey(hwnd: HWND, id: i32) -> BOOL;
+    fn CreatePopupMenu() -> HANDLE;
+    fn AppendMenuW(hmenu: HANDLE, flags: UINT, id_new_item: usize, new_item: *const u16) -> BOOL;
+    fn SetMenuDefaultItem(hmenu: HANDLE, item: UINT, by_pos: UINT) -> BOOL;
+    fn TrackPopupMenuEx(hmenu: HANDLE, flags: UINT, x: i32, y: i32, hwnd: HWND, lptpm: *const c_void) -> BOOL;
+    fn DestroyMenu(hmenu: HANDLE) -> BOOL;
+    fn PostMessageW(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> BOOL;
+    fn PostQuitMessage(exit_code: i32);
+    fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
+    fn CreateWindowExW(
+        ex_style: DWORD,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: DWORD,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: HWND,
+        menu: HANDLE,
+        inst: HINSTANCE,
+        param: *mut c_void,
+    ) -> HWND;
+    fn DestroyWindow(hwnd: HWND) -> BOOL;
+    fn DefWindowProcW(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
+    fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: UINT) -> BOOL;
+    fn SetWindowRgn(hwnd: HWND, rgn: HRGN, redraw: BOOL) -> i32;
+    fn SetWindowDisplayAffinity(hwnd: HWND, affinity: DWORD) -> BOOL;
+    fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: BOOL) -> BOOL;
+    fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
+    fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> BOOL;
+    fn FillRect(hdc: HDC, rc: *const RECT, brush: HBRUSH) -> i32;
+    fn SetWinEventHook(
+        ev_min: DWORD,
+        ev_max: DWORD,
+        hmod: HANDLE,
+        cb: extern "system" fn(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD),
+        id_proc: DWORD,
+        id_thread: DWORD,
+        flags: DWORD,
+    ) -> HWINEVENTHOOK;
+    fn UnhookWinEvent(hook: HWINEVENTHOOK) -> BOOL;
+    fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: UINT, max: UINT) -> BOOL;
+    fn PeekMessageW(msg: *mut MSG, hwnd: HWND, min: UINT, max: UINT, remove: UINT) -> BOOL;
+    fn TranslateMessage(msg: *const MSG) -> BOOL;
+    fn DispatchMessageW(msg: *const MSG) -> LRESULT;
+    fn MsgWaitForMultipleObjects(count: DWORD, handles: *const HANDLE, wait_all: BOOL, ms: DWORD, wake_mask: DWORD) -> DWORD;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegCreateKeyExW(
+        hkey: HKEY,
+        subkey: *const u16,
+        reserved: DWORD,
+        class: *const u16,
+        options: DWORD,
+        sam: DWORD,
+        sec: *const c_void,
+        result: *mut HKEY,
+        disp: *mut DWORD,
+    ) -> LONG;
+    fn RegOpenKeyExW(hkey: HKEY, subkey: *const u16, options: DWORD, sam: DWORD, result: *mut HKEY) -> LONG;
+    fn RegQueryValueExW(
+        hkey: HKEY,
+        val_name: *const u16,
+        reserved: *mut DWORD,
+        val_type: *mut DWORD,
+        data: *mut u8,
+        data_len: *mut DWORD,
+    ) -> LONG;
+    fn RegSetValueExW(
+        hkey: HKEY,
+        val_name: *const u16,
+        reserved: DWORD,
+        val_type: DWORD,
+        data: *const u8,
+        cb_data: DWORD,
+    ) -> LONG;
+    fn RegNotifyChangeKeyValue(
+        hkey: HKEY,
+        watch_subtree: BOOL,
+        notify_filter: DWORD,
+        h_event: HANDLE,
+        asynchronous: BOOL,
+    ) -> LONG;
+    fn RegCloseKey(hkey: HKEY) -> LONG;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn Shell_NotifyIconW(dw_message: DWORD, lp_data: *const NOTIFYICONDATAW) -> BOOL;
+    fn ExtractIconExW(file: *const u16, idx: i32, large: *mut HANDLE, small: *mut HANDLE, n_icons: UINT) -> UINT;
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut c_void, dw_coinit: DWORD) -> HRESULT;
+    fn CoUninitialize();
+    fn CoCreateInstance(
+        rclsid: *const GUID,
+        p_unk_outer: *mut c_void,
+        dw_cls_context: DWORD,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT;
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn from_wide_nul(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    OsString::from_wide(&buf[..end]).to_string_lossy().into_owned()
+}
+
+// ============================================================================
+// Pure-Rust FIPS 180-4 SHA-256 (Zero dependencies, tracks KakaoTalkUI updates)
+// ============================================================================
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let data = fs::read(path).ok()?;
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = data;
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in &h {
+        out.push_str(&format!("{:08x}", word));
+    }
+    Some(out)
+}
+
+// ============================================================================
+// Configuration (Safe defaults + Tier 1/2 knobs, dangerous QSG flags guarded)
+// ============================================================================
+struct Config {
+    kakao_exe_path: String, // Optional custom path to KakaoTalkUI.exe (empty = auto-detect)
+    block_webview2: bool,
+    webview2_diet_args: String,
+    font_engine: String,
+    disable_qml_distancefield: bool,
+    rhi_backend: String,
+    render_loop: String,
+    transient_images: bool,
+    no_depth_buffer: bool,
+    no_stencil_buffer: bool,
+    no_vblank_thread: bool,
+    atlas_width: u32,
+    atlas_height: u32,
+    atlas_size_limit: u32,
+    // mimalloc 3.3.2 real v3 options
+    mimalloc_arena_reserve: u64, // 0 = mimalloc default
+    mimalloc_purge_delay: u64,
+    mimalloc_reset_delay: u64,
+    mimalloc_arena_purge_mult: u64,
+    mimalloc_page_commit_on_demand: bool,
+    mimalloc_page_reclaim_on_free: bool,
+    mimalloc_abandoned_reclaim_on_free: bool,
+    // Banner cover v2.1
+    cover_bottom_banner: bool,
+    cover_mode: String, // "child" (WS_CHILD locked to parent) | "popup" (owned WS_POPUP)
+    banner_height_dip: u32,
+    sidebar_width_dip: u32,
+    exclude_from_capture: bool,
+    // Custom proxy tray icon v2.2
+    tray_icon_enabled: bool,
+    tray_icon_path: String,
+    tray_toggle_chats: bool,
+    start_hidden: bool,
+    solo_chat_on_notify: bool,
+    minimize_to_tray: bool,
+    suppress_taskbar_flash: bool,
+    hide_original_tray: bool,
+    toggle_hotkey: String,
+    // Idle memory lifecycle (gentler defaults)
+    idle_trim_enabled: bool,
+    idle_trim_delay_sec: u64,
+    idle_trim_reapply_sec: u64,
+    // Update survival & hygiene
+    auto_repair_hooks: bool,
+    clean_webview2_bloat: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            kakao_exe_path: String::new(),
+            block_webview2: false,
+            webview2_diet_args: "--disable-gpu --in-process-gpu --renderer-process-limit=1 --disable-component-update --disable-background-networking --disable-extensions --disable-sync --no-pings --disable-speech-api --disable-features=msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,SpareRendererForSitePerProcess,BackForwardCache --js-flags=--max-old-space-size=32".to_string(),
+            font_engine: "directwrite".to_string(),
+            disable_qml_distancefield: false,
+            rhi_backend: String::new(),
+            render_loop: String::new(),
+            transient_images: false,
+            no_depth_buffer: false,
+            no_stencil_buffer: false,
+            no_vblank_thread: false,
+            atlas_width: 0,
+            atlas_height: 0,
+            atlas_size_limit: 0,
+            mimalloc_arena_reserve: 33_554_432,
+            mimalloc_purge_delay: 0,
+            mimalloc_reset_delay: 0,
+            mimalloc_arena_purge_mult: 1,
+            mimalloc_page_commit_on_demand: true,
+            mimalloc_page_reclaim_on_free: true,
+            mimalloc_abandoned_reclaim_on_free: true,
+            cover_bottom_banner: false,
+            cover_mode: "child".to_string(),
+            banner_height_dip: 100,
+            sidebar_width_dip: 68,
+            exclude_from_capture: false,
+            tray_icon_enabled: true,
+            tray_icon_path: "tray.ico".to_string(),
+            tray_toggle_chats: true,
+            start_hidden: true,
+            solo_chat_on_notify: true,
+            minimize_to_tray: true,
+            suppress_taskbar_flash: true,
+            hide_original_tray: true,
+            toggle_hotkey: "Alt+K".to_string(),
+            idle_trim_enabled: true,
+            idle_trim_delay_sec: 45,
+            idle_trim_reapply_sec: 600,
+            auto_repair_hooks: false,
+            clean_webview2_bloat: false,
+        }
+    }
+}
+
+fn parse_flat_json(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for raw_line in text.trim_start_matches('\u{FEFF}').lines() {
+        let line = raw_line.trim().trim_end_matches(',');
+        if let Some(colon) = line.find(':') {
+            let k = line[..colon].trim().trim_matches('"');
+            let v = line[colon + 1..].trim();
+            if !k.is_empty() && !v.is_empty() {
+                let unquoted = if v.starts_with('"') && v.ends_with('"') && v.len() >= 2 {
+                    v[1..v.len() - 1].replace("\\\"", "\"").replace("\\\\", "\\")
+                } else {
+                    v.to_string()
+                };
+                map.insert(k.to_string(), unquoted);
+            }
+        }
+    }
+    map
+}
+
+fn load_config(base_dir: &Path) -> Config {
+    let mut cfg = Config::default();
+    let p = base_dir.join("config.json");
+    if let Ok(text) = fs::read_to_string(&p) {
+        let m = parse_flat_json(&text);
+        if let Some(v) = m.get("kakao_exe_path") { cfg.kakao_exe_path = v.clone(); }
+        if let Some(v) = m.get("block_webview2") { cfg.block_webview2 = v == "true"; }
+        if let Some(v) = m.get("webview2_diet_args") { cfg.webview2_diet_args = v.clone(); }
+        if let Some(v) = m.get("font_engine") { cfg.font_engine = v.clone(); }
+        if let Some(v) = m.get("disable_qml_distancefield") { cfg.disable_qml_distancefield = v == "true"; }
+        if let Some(v) = m.get("rhi_backend") { cfg.rhi_backend = v.clone(); }
+        if let Some(v) = m.get("render_loop") { cfg.render_loop = v.clone(); }
+        if let Some(v) = m.get("transient_images") { cfg.transient_images = v == "true"; }
+        if let Some(v) = m.get("no_depth_buffer") { cfg.no_depth_buffer = v == "true"; }
+        if let Some(v) = m.get("no_stencil_buffer") { cfg.no_stencil_buffer = v == "true"; }
+        if let Some(v) = m.get("no_vblank_thread") { cfg.no_vblank_thread = v == "true"; }
+        if let Some(v) = m.get("atlas_width").and_then(|x| x.parse().ok()) { cfg.atlas_width = v; }
+        if let Some(v) = m.get("atlas_height").and_then(|x| x.parse().ok()) { cfg.atlas_height = v; }
+        if let Some(v) = m.get("atlas_size_limit").and_then(|x| x.parse().ok()) { cfg.atlas_size_limit = v; }
+        if let Some(v) = m.get("mimalloc_arena_reserve").and_then(|x| x.parse().ok()) { cfg.mimalloc_arena_reserve = v; }
+        if let Some(v) = m.get("mimalloc_purge_delay").and_then(|x| x.parse().ok()) { cfg.mimalloc_purge_delay = v; }
+        if let Some(v) = m.get("mimalloc_reset_delay").and_then(|x| x.parse().ok()) { cfg.mimalloc_reset_delay = v; }
+        if let Some(v) = m.get("mimalloc_arena_purge_mult").and_then(|x| x.parse().ok()) { cfg.mimalloc_arena_purge_mult = v; }
+        if let Some(v) = m.get("mimalloc_page_commit_on_demand") { cfg.mimalloc_page_commit_on_demand = v == "true"; }
+        if let Some(v) = m.get("mimalloc_page_reclaim_on_free") { cfg.mimalloc_page_reclaim_on_free = v == "true"; }
+        if let Some(v) = m.get("mimalloc_abandoned_reclaim_on_free") { cfg.mimalloc_abandoned_reclaim_on_free = v == "true"; }
+        if let Some(v) = m.get("cover_bottom_banner") { cfg.cover_bottom_banner = v == "true"; }
+        if let Some(v) = m.get("cover_mode") { cfg.cover_mode = v.clone(); }
+        if let Some(v) = m.get("banner_height_dip").and_then(|x| x.parse().ok()) { cfg.banner_height_dip = v; }
+        if let Some(v) = m.get("sidebar_width_dip").and_then(|x| x.parse().ok()) { cfg.sidebar_width_dip = v; }
+        if let Some(v) = m.get("exclude_from_capture") { cfg.exclude_from_capture = v == "true"; }
+        if let Some(v) = m.get("tray_icon_enabled") { cfg.tray_icon_enabled = v == "true"; }
+        if let Some(v) = m.get("tray_icon_path") { cfg.tray_icon_path = v.clone(); }
+        if let Some(v) = m.get("tray_toggle_chats") { cfg.tray_toggle_chats = v == "true"; }
+        if let Some(v) = m.get("start_hidden") { cfg.start_hidden = v == "true"; }
+        if let Some(v) = m.get("solo_chat_on_notify") { cfg.solo_chat_on_notify = v == "true"; }
+        if let Some(v) = m.get("minimize_to_tray") { cfg.minimize_to_tray = v == "true"; }
+        if let Some(v) = m.get("suppress_taskbar_flash") { cfg.suppress_taskbar_flash = v == "true"; }
+        if let Some(v) = m.get("hide_original_tray") { cfg.hide_original_tray = v == "true"; }
+        if let Some(v) = m.get("toggle_hotkey") { cfg.toggle_hotkey = v.clone(); }
+        if let Some(v) = m.get("idle_trim_enabled") { cfg.idle_trim_enabled = v == "true"; }
+        if let Some(v) = m.get("idle_trim_delay_sec").and_then(|x| x.parse().ok()) { cfg.idle_trim_delay_sec = v; }
+        if let Some(v) = m.get("idle_trim_reapply_sec").and_then(|x| x.parse().ok()) { cfg.idle_trim_reapply_sec = v; }
+        if let Some(v) = m.get("auto_repair_hooks") { cfg.auto_repair_hooks = v == "true"; }
+        if let Some(v) = m.get("clean_webview2_bloat") { cfg.clean_webview2_bloat = v == "true"; }
+    }
+    cfg
+}
+
+fn log_line(base_dir: &Path, msg: &str) {
+    let p = base_dir.join("kakaolight.log");
+    if let Ok(meta) = fs::metadata(&p) {
+        if meta.len() > 131_072 {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&p) {
+        let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let _ = writeln!(f, "[{}] {}", secs, msg);
+    }
+}
+
+fn save_state_journal(base_dir: &Path, kakao_exe: &Path, sha256: &str) {
+    let size = fs::metadata(kakao_exe).map(|m| m.len()).unwrap_or(0);
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let content = format!(
+        "{{\n  \"kakaolight_version\": \"{}\",\n  \"kakao_exe\": \"{}\",\n  \"kakao_exe_size\": {},\n  \"kakao_exe_sha256\": \"{}\",\n  \"updated_unix\": {}\n}}\n",
+        VERSION_STR,
+        kakao_exe.to_string_lossy().replace('\\', "\\\\"),
+        size,
+        sha256,
+        ts
+    );
+    let _ = fs::write(base_dir.join("state.json"), content);
+}
+
+// ============================================================================
+// Registry Helpers
+// ============================================================================
+fn reg_read_sz_root(root: HKEY, subkey: &str, name: &str) -> Option<String> {
+    unsafe {
+        let mut hkey: HKEY = ptr::null_mut();
+        let sk = to_wide(subkey);
+        if RegOpenKeyExW(root, sk.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let vn = to_wide(name);
+        let mut typ: DWORD = 0;
+        let mut len: DWORD = 0;
+        let rc = RegQueryValueExW(hkey, vn.as_ptr(), ptr::null_mut(), &mut typ, ptr::null_mut(), &mut len);
+        if rc != 0 || len == 0 {
+            RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let rc2 = RegQueryValueExW(hkey, vn.as_ptr(), ptr::null_mut(), &mut typ, buf.as_mut_ptr(), &mut len);
+        RegCloseKey(hkey);
+        if rc2 != 0 {
+            return None;
+        }
+        let u16s: Vec<u16> = buf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        Some(from_wide_nul(&u16s))
+    }
+}
+
+fn reg_read_sz(subkey: &str, name: &str) -> Option<String> {
+    reg_read_sz_root(HKEY_CURRENT_USER, subkey, name)
+}
+
+fn reg_read_dword(subkey: &str, name: &str) -> Option<DWORD> {
+    unsafe {
+        let mut hkey: HKEY = ptr::null_mut();
+        let sk = to_wide(subkey);
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sk.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let vn = to_wide(name);
+        let mut typ: DWORD = 0;
+        let mut val: DWORD = 0;
+        let mut len: DWORD = 4;
+        let rc = RegQueryValueExW(hkey, vn.as_ptr(), ptr::null_mut(), &mut typ, &mut val as *mut DWORD as *mut u8, &mut len);
+        RegCloseKey(hkey);
+        if rc == 0 && typ == REG_DWORD { Some(val) } else { None }
+    }
+}
+
+fn reg_write_sz(subkey: &str, name: &str, value: &str) -> bool {
+    unsafe {
+        let mut hkey: HKEY = ptr::null_mut();
+        let sk = to_wide(subkey);
+        let mut disp: DWORD = 0;
+        if RegCreateKeyExW(HKEY_CURRENT_USER, sk.as_ptr(), 0, ptr::null(), 0, KEY_WRITE, ptr::null(), &mut hkey, &mut disp) != 0 {
+            return false;
+        }
+        let vn = to_wide(name);
+        let vw = to_wide(value);
+        let bytes = std::slice::from_raw_parts(vw.as_ptr() as *const u8, vw.len() * 2);
+        let rc = RegSetValueExW(hkey, vn.as_ptr(), 0, REG_SZ, bytes.as_ptr(), bytes.len() as DWORD);
+        RegCloseKey(hkey);
+        rc == 0
+    }
+}
+
+// ============================================================================
+// Theme Resolution: talkSetting.db (in-app override) -> Windows AppsUseLightTheme
+// ============================================================================
+fn is_windows_dark_mode() -> bool {
+    reg_read_dword(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme")
+        .map(|v| v == 0)
+        .unwrap_or(true)
+}
+
+fn read_inapp_theme_setting() -> Option<String> {
+    let local_app = env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    let db_path = local_app.join(r"Kakao\Talk\talkSetting.db");
+    let wal_path = local_app.join(r"Kakao\Talk\talkSetting.db-wal");
+    // Check WAL first (most recent uncommitted page), then main DB
+    for p in [&wal_path, &db_path] {
+        if let Ok(bytes) = fs::read(p) {
+            let needle = b"talk_theme";
+            for (pos, w) in bytes.windows(needle.len()).enumerate().rev() {
+                if w == needle {
+                    let tail = &bytes[pos + needle.len()..];
+                    if tail.starts_with(b"DARK") || tail.starts_with(b"dark") {
+                        return Some("DARK".to_string());
+                    }
+                    if tail.starts_with(b"LIGHT") || tail.starts_with(b"light") {
+                        return Some("LIGHT".to_string());
+                    }
+                    if tail.starts_with(b"AUTO") || tail.starts_with(b"auto") {
+                        return Some("AUTO".to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_effective_dark_mode() -> bool {
+    match read_inapp_theme_setting().as_deref() {
+        Some("DARK") => true,
+        Some("LIGHT") => false,
+        _ => is_windows_dark_mode(),
+    }
+}
+
+fn is_kakao_logged_in() -> bool {
+    let local_app = match env::var_os("LOCALAPPDATA") {
+        Some(v) => PathBuf::from(v),
+        None => return false,
+    };
+    let users_dir = local_app.join(r"Kakao\Talk\users");
+    if let Ok(entries) = fs::read_dir(&users_dir) {
+        for e in entries.flatten() {
+            if e.path().join("talkUser.edb-shm").exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn derive_kakao_root(exe: &Path) -> PathBuf {
+    if let Some(parent) = exe.parent() {
+        if parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.eq_ignore_ascii_case("bin"))
+            .unwrap_or(false)
+        {
+            if let Some(root) = parent.parent() {
+                return root.to_path_buf();
+            }
+        }
+        return parent.to_path_buf();
+    }
+    PathBuf::from(".")
+}
+
+fn resolve_kakao_exe_candidate(raw: &Path) -> Option<PathBuf> {
+    let lower = raw.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("kakaolight") {
+        return None;
+    }
+    if raw.is_file() {
+        let is_ui = raw
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.eq_ignore_ascii_case("KakaoTalkUI.exe"))
+            .unwrap_or(false);
+        if is_ui {
+            return Some(raw.to_path_buf());
+        }
+        // e.g. DisplayIcon pointing to KakaoTalk.exe in root -> check sibling bin\KakaoTalkUI.exe
+        if let Some(parent) = raw.parent() {
+            let ui_in_bin = parent.join(r"bin\KakaoTalkUI.exe");
+            if ui_in_bin.is_file() {
+                return Some(ui_in_bin);
+            }
+            let ui_same = parent.join("KakaoTalkUI.exe");
+            if ui_same.is_file() {
+                return Some(ui_same);
+            }
+        }
+    } else if raw.is_dir() {
+        let ui_in_bin = raw.join(r"bin\KakaoTalkUI.exe");
+        if ui_in_bin.is_file() {
+            return Some(ui_in_bin);
+        }
+        let ui_same = raw.join("KakaoTalkUI.exe");
+        if ui_same.is_file() {
+            return Some(ui_same);
+        }
+    }
+    None
+}
+
+fn extract_path_from_reg_value(val: &str) -> Option<PathBuf> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("").trim()
+    } else {
+        // Strip ",0" icon index suffix or trailing CLI args
+        let no_icon_idx = trimmed.split(',').next().unwrap_or(trimmed).trim();
+        if let Some(pos) = no_icon_idx.to_ascii_lowercase().find(".exe") {
+            &no_icon_idx[..pos + 4]
+        } else {
+            no_icon_idx
+        }
+    };
+    if candidate.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(candidate))
+    }
+}
+
+fn kakao_paths(configured_exe: &str) -> (PathBuf, PathBuf) {
+    // 1. Explicit config.json override (file or install root dir)
+    let cfg_trim = configured_exe.trim();
+    if !cfg_trim.is_empty() {
+        let p = PathBuf::from(cfg_trim);
+        if let Some(found) = resolve_kakao_exe_candidate(&p) {
+            return (derive_kakao_root(&found), found);
+        }
+        if p.is_file() {
+            return (derive_kakao_root(&p), p);
+        }
+    }
+
+    // 2. Standard per-user & system-wide Qt6 KakaoTalk install locations
+    let mut std_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(local_app) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        std_candidates.push(local_app.join(r"Programs\Kakao\KakaoTalk\bin\KakaoTalkUI.exe"));
+    } else if let Some(prof) = env::var_os("USERPROFILE").map(PathBuf::from) {
+        std_candidates.push(prof.join(r"AppData\Local\Programs\Kakao\KakaoTalk\bin\KakaoTalkUI.exe"));
+    }
+    if let Some(pf86) = env::var_os("ProgramFiles(x86)").map(PathBuf::from) {
+        std_candidates.push(pf86.join(r"Kakao\KakaoTalk\bin\KakaoTalkUI.exe"));
+    }
+    if let Some(pf) = env::var_os("ProgramFiles").map(PathBuf::from) {
+        std_candidates.push(pf.join(r"Kakao\KakaoTalk\bin\KakaoTalkUI.exe"));
+    }
+    for cand in &std_candidates {
+        if cand.is_file() {
+            return (derive_kakao_root(cand), cand.clone());
+        }
+    }
+
+    // 3. Registry auto-discovery (HKCU & HKLM: protocol, Run, Uninstall)
+    let reg_probes: [(HKEY, &str, &str); 10] = [
+        (HKEY_CURRENT_USER, r"Software\Classes\kakaotalk\shell\open\command", ""),
+        (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", "Talk"),
+        (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall\KakaoTalk", "InstallLocation"),
+        (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall\KakaoTalk", "DisplayIcon"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\KakaoTalk", "InstallLocation"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\KakaoTalk", "DisplayIcon"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\KakaoTalk", "InstallLocation"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\KakaoTalk", "DisplayIcon"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Classes\kakaotalk\shell\open\command", ""),
+        (HKEY_CURRENT_USER, r"Software\Kakao\KakaoTalk", "InstallPath"),
+    ];
+    for &(root_key, subkey, val_name) in &reg_probes {
+        if let Some(raw_val) = reg_read_sz_root(root_key, subkey, val_name) {
+            if let Some(path) = extract_path_from_reg_value(&raw_val) {
+                if let Some(found) = resolve_kakao_exe_candidate(&path) {
+                    return (derive_kakao_root(&found), found);
+                }
+            }
+        }
+    }
+
+    // 4. Default expected path (never hardcodes any personal username)
+    let default_exe = std_candidates.into_iter().next().unwrap_or_else(|| {
+        PathBuf::from(r"C:\Program Files (x86)\Kakao\KakaoTalk\bin\KakaoTalkUI.exe")
+    });
+    (derive_kakao_root(&default_exe), default_exe)
+}
+
+// ============================================================================
+// Pure Win32 COM IShellLinkW + IPersistFile (ZERO powershell.exe spawns!)
+// Verified vtable indices against Windows 10.0.22621.0 SDK ShObjIdl_core.h / objidl.h
+// ============================================================================
+unsafe fn com_vtable_fn<T>(obj: *mut c_void, index: usize) -> T {
+    let vtbl = *(obj as *const *const *const c_void);
+    std::mem::transmute_copy(&*vtbl.add(index))
+}
+
+unsafe fn com_release(obj: *mut c_void) {
+    if !obj.is_null() {
+        let release: extern "system" fn(*mut c_void) -> u32 = com_vtable_fn(obj, 2);
+        release(obj);
+    }
+}
+
+fn read_shortcut_target_args(lnk_path: &Path) -> Option<(String, String)> {
+    if !lnk_path.exists() {
+        return None;
+    }
+    unsafe {
+        let hr_init = CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        let need_uninit = hr_init == 0 || hr_init == 1; // S_OK or S_FALSE
+
+        let mut psl: *mut c_void = ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_SHELL_LINK,
+            ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ISHELL_LINK_W,
+            &mut psl,
+        );
+        if hr != 0 || psl.is_null() {
+            if need_uninit { CoUninitialize(); }
+            return None;
+        }
+
+        let qi: extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT = com_vtable_fn(psl, 0);
+        let mut ppf: *mut c_void = ptr::null_mut();
+        let mut out = None;
+        if qi(psl, &IID_IPERSIST_FILE, &mut ppf) == 0 && !ppf.is_null() {
+            let load: extern "system" fn(*mut c_void, *const u16, DWORD) -> HRESULT = com_vtable_fn(ppf, 5);
+            let w_lnk = to_wide(&lnk_path.to_string_lossy());
+            if load(ppf, w_lnk.as_ptr(), 0) == 0 {
+                let get_path: extern "system" fn(*mut c_void, *mut u16, i32, *mut c_void, DWORD) -> HRESULT = com_vtable_fn(psl, 3);
+                let get_args: extern "system" fn(*mut c_void, *mut u16, i32) -> HRESULT = com_vtable_fn(psl, 10);
+                let mut pbuf = [0u16; 1024];
+                let mut abuf = [0u16; 1024];
+                let _ = get_path(psl, pbuf.as_mut_ptr(), 1024, ptr::null_mut(), 0);
+                let _ = get_args(psl, abuf.as_mut_ptr(), 1024);
+                out = Some((from_wide_nul(&pbuf), from_wide_nul(&abuf)));
+            }
+            com_release(ppf);
+        }
+        com_release(psl);
+        if need_uninit { CoUninitialize(); }
+        out
+    }
+}
+
+fn write_shortcut_native(lnk_path: &Path, target: &str, args: &str, workdir: &str, icon_path: &str, icon_idx: i32) -> bool {
+    unsafe {
+        let hr_init = CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        let need_uninit = hr_init == 0 || hr_init == 1;
+
+        let mut psl: *mut c_void = ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_SHELL_LINK,
+            ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ISHELL_LINK_W,
+            &mut psl,
+        );
+        if hr != 0 || psl.is_null() {
+            if need_uninit { CoUninitialize(); }
+            return false;
+        }
+
+        let set_path: extern "system" fn(*mut c_void, *const u16) -> HRESULT = com_vtable_fn(psl, 20);
+        let set_args: extern "system" fn(*mut c_void, *const u16) -> HRESULT = com_vtable_fn(psl, 11);
+        let set_wd: extern "system" fn(*mut c_void, *const u16) -> HRESULT = com_vtable_fn(psl, 9);
+        let set_icon: extern "system" fn(*mut c_void, *const u16, i32) -> HRESULT = com_vtable_fn(psl, 17);
+        let qi: extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT = com_vtable_fn(psl, 0);
+
+        let w_target = to_wide(target);
+        let w_args = to_wide(args);
+        let w_wd = to_wide(workdir);
+        let w_icon = to_wide(icon_path);
+        let w_lnk = to_wide(&lnk_path.to_string_lossy());
+
+        let _ = set_path(psl, w_target.as_ptr());
+        let _ = set_args(psl, w_args.as_ptr());
+        let _ = set_wd(psl, w_wd.as_ptr());
+        let _ = set_icon(psl, w_icon.as_ptr(), icon_idx);
+
+        let mut ppf: *mut c_void = ptr::null_mut();
+        let mut ok = false;
+        if qi(psl, &IID_IPERSIST_FILE, &mut ppf) == 0 && !ppf.is_null() {
+            let save: extern "system" fn(*mut c_void, *const u16, BOOL) -> HRESULT = com_vtable_fn(ppf, 6);
+            ok = save(ppf, w_lnk.as_ptr(), 1) == 0;
+            com_release(ppf);
+        }
+
+        com_release(psl);
+        if need_uninit { CoUninitialize(); }
+        ok
+    }
+}
+
+fn ensure_shortcut(lnk_path: &Path, target: &str, args: &str, workdir: &str, icon_path: &str, create_if_missing: bool) -> bool {
+    if !lnk_path.exists() && !create_if_missing {
+        return false;
+    }
+    if let Some((cur_target, cur_args)) = read_shortcut_target_args(lnk_path) {
+        if cur_target.eq_ignore_ascii_case(target) && cur_args == args {
+            return false; // Already accurate -> no disk write!
+        }
+    }
+    write_shortcut_native(lnk_path, target, args, workdir, icon_path, 0)
+}
+
+const HOOKED_PROTOCOLS: [&str; 3] = [
+    r"Software\Classes\kakaotalk\shell\open\command",
+    r"Software\Classes\kakaoopen\shell\open\command",
+    r"Software\Classes\kakaobzm\shell\open\command",
+];
+
+fn repair_hooks(self_exe: &Path, base_dir: &Path, kakao_root: &Path, kakao_exe: &Path) -> bool {
+    let self_str = self_exe.to_string_lossy();
+    let run_val = format!("\"{}\" -bystartup", self_str);
+    let proto_val = format!("\"{}\" \"%1\"", self_str);
+    let mut changed = false;
+
+    if reg_read_sz(r"Software\Microsoft\Windows\CurrentVersion\Run", "Talk").as_deref() != Some(run_val.as_str()) {
+        if reg_write_sz(r"Software\Microsoft\Windows\CurrentVersion\Run", "Talk", &run_val) {
+            changed = true;
+        }
+    }
+    for proto in &HOOKED_PROTOCOLS {
+        if reg_read_sz(proto, "").as_deref() != Some(proto_val.as_str()) {
+            if reg_write_sz(proto, "", &proto_val) {
+                changed = true;
+            }
+        }
+    }
+
+    let icon_path = kakao_exe.to_string_lossy().into_owned();
+    let wd = kakao_root.to_string_lossy().into_owned();
+    if let Some(roaming) = env::var_os("APPDATA").map(PathBuf::from) {
+        let start_dir = roaming.join(r"Microsoft\Windows\Start Menu\Programs");
+        for name in ["카카오톡.lnk", "KakaoTalk.lnk"] {
+            let main_lnk = start_dir.join(name);
+            if ensure_shortcut(&main_lnk, &self_str, "", &wd, &icon_path, false) {
+                changed = true;
+            }
+        }
+        let wv_lnk = start_dir.join("카카오톡 (WebView2 포함).lnk");
+        if ensure_shortcut(&wv_lnk, &self_str, "--with-webview", &wd, &icon_path, true) {
+            changed = true;
+        }
+    }
+    if let Some(prof) = env::var_os("USERPROFILE").map(PathBuf::from) {
+        for name in ["카카오톡.lnk", "KakaoTalk.lnk"] {
+            let desk_lnk = prof.join("Desktop").join(name);
+            if ensure_shortcut(&desk_lnk, &self_str, "", &wd, &icon_path, false) {
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
+        log_line(base_dir, "Repaired launch hooks (Run/3 Protocols/Shortcuts via native COM) -> KakaoLight v2");
+    }
+    changed
+}
+
+fn uninstall_hooks(base_dir: &Path, kakao_root: &Path, kakao_exe: &Path) {
+    let k_str = kakao_exe.to_string_lossy();
+    let run_val = format!("\"{}\" -bystartup", k_str);
+    let proto_val = format!("\"{}\" \"%1\"", k_str);
+    let _ = reg_write_sz(r"Software\Microsoft\Windows\CurrentVersion\Run", "Talk", &run_val);
+    for proto in &HOOKED_PROTOCOLS {
+        let _ = reg_write_sz(proto, "", &proto_val);
+    }
+
+    let wd = kakao_root.to_string_lossy().into_owned();
+    if let Some(roaming) = env::var_os("APPDATA").map(PathBuf::from) {
+        let start_dir = roaming.join(r"Microsoft\Windows\Start Menu\Programs");
+        for name in ["카카오톡.lnk", "KakaoTalk.lnk"] {
+            let main_lnk = start_dir.join(name);
+            if main_lnk.exists() {
+                let _ = write_shortcut_native(&main_lnk, &k_str, "", &wd, &k_str, 0);
+            }
+        }
+        let _ = fs::remove_file(start_dir.join("카카오톡 (WebView2 포함).lnk"));
+    }
+    if let Some(prof) = env::var_os("USERPROFILE").map(PathBuf::from) {
+        for name in ["카카오톡.lnk", "KakaoTalk.lnk"] {
+            let desk_lnk = prof.join("Desktop").join(name);
+            if desk_lnk.exists() {
+                let _ = write_shortcut_native(&desk_lnk, &k_str, "", &wd, &k_str, 0);
+            }
+        }
+    }
+    let _ = Command::new("schtasks.exe")
+        .args(["/Delete", "/TN", "KakaoLightAutoRepair", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    log_line(base_dir, "Uninstalled KakaoLight hooks -> restored original KakaoTalkUI.exe");
+}
+
+// ============================================================================
+// Argument Whitelist Validation (Blocks arbitrary CLI injection via URLs)
+// ============================================================================
+fn is_safe_forward_arg(arg: &str) -> bool {
+    if arg.is_empty() || arg.len() > 2048 || arg.contains('\0') || arg.contains('\r') || arg.contains('\n') {
+        return false;
+    }
+    let lower = arg.to_ascii_lowercase();
+    if matches!(lower.as_str(), "-bystartup" | "-silent" | "-minimized" | "/bystartup") {
+        return true;
+    }
+    if lower.starts_with("kakaotalk://") || lower.starts_with("kakaoopen://") || lower.starts_with("kakaobzm://") {
+        return true;
+    }
+    false
+}
+
+// ============================================================================
+// Process & Window Enumeration
+// ============================================================================
+fn list_processes_by_name(target_lower: &str) -> Vec<(DWORD, DWORD)> {
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == (-1isize as HANDLE) || snap.is_null() {
+            return out;
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as DWORD;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                let name = from_wide_nul(&pe.sz_exe_file).to_ascii_lowercase();
+                if name == target_lower {
+                    out.push((pe.th32_process_id, pe.th32_parent_process_id));
+                }
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+fn find_descendant_wv2_pids(root_pid: DWORD) -> Vec<DWORD> {
+    let wvs = list_processes_by_name("msedgewebview2.exe");
+    let mut result = Vec::new();
+    let mut frontier = vec![root_pid];
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for &(pid, ppid) in &wvs {
+            if frontier.contains(&ppid) && !result.contains(&pid) {
+                result.push(pid);
+                next.push(pid);
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    result
+}
+
+struct WindowScan {
+    pid: DWORD,
+    any_active_visible: bool,
+    exact_main_hwnd: Option<HWND>,
+    prefix_main_hwnd: Option<HWND>,
+    qt_tray_hwnd: Option<HWND>,
+    all_hwnds: Vec<HWND>,
+    z_counter: usize,
+    visible_user_windows: Vec<(HWND, usize)>,
+    hidden_iconic_windows: Vec<HWND>,
+}
+
+fn is_exact_main_title(ttl: &str) -> bool {
+    ttl == "카카오톡" || ttl == "KakaoTalk"
+}
+
+fn is_prefix_main_title(ttl: &str) -> bool {
+    ttl.starts_with("카카오톡 ") || ttl.starts_with("카카오톡(")
+        || ttl.starts_with("KakaoTalk ") || ttl.starts_with("KakaoTalk(")
+}
+
+extern "system" fn enum_win_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    unsafe {
+        let scan = &mut *(lparam as *mut WindowScan);
+        let z = scan.z_counter;
+        scan.z_counter += 1;
+
+        let mut pid: DWORD = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != scan.pid {
+            return 1;
+        }
+        scan.all_hwnds.push(hwnd);
+
+        let mut cls_buf = [0u16; 128];
+        let clen = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), 128);
+        let cls = if clen > 0 { from_wide_nul(&cls_buf[..clen as usize]) } else { String::new() };
+        if cls.contains("TrayIconMessageWindowClass") {
+            scan.qt_tray_hwnd = Some(hwnd);
+            return 1;
+        }
+        if !cls.contains("QWindow") {
+            return 1;
+        }
+        let mut ttl_buf = [0u16; 128];
+        let tlen = GetWindowTextW(hwnd, ttl_buf.as_mut_ptr(), 128);
+        let ttl = if tlen > 0 { from_wide_nul(&ttl_buf[..tlen as usize]) } else { String::new() };
+
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let has_rect = GetWindowRect(hwnd, &mut r) != 0;
+        let w = if has_rect { r.right - r.left } else { 0 };
+        let h = if has_rect { r.bottom - r.top } else { 0 };
+
+        if is_exact_main_title(&ttl) && (w > 200 && h > 300 || scan.exact_main_hwnd.is_none()) {
+            scan.exact_main_hwnd = Some(hwnd);
+        } else if is_prefix_main_title(&ttl) && (w > 200 && h > 300 || scan.prefix_main_hwnd.is_none()) {
+            scan.prefix_main_hwnd = Some(hwnd);
+        }
+
+        let vis = IsWindowVisible(hwnd) != 0;
+        let iconic = IsIconic(hwnd) != 0;
+        if vis && !iconic && w > 180 && h > 150 {
+            scan.any_active_visible = true;
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as DWORD;
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as DWORD;
+            if cls.contains("QWindowIcon")
+                && (ex & WS_EX_TOOLWINDOW) == 0
+                && (style & WS_CAPTION) != 0
+                && !ttl.is_empty()
+                && ttl != "KakaoTalkUI"
+                && w >= 220
+                && h >= 200
+            {
+                scan.visible_user_windows.push((hwnd, z));
+            }
+        } else if !vis && iconic {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as DWORD;
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as DWORD;
+            if cls.contains("QWindowIcon")
+                && (ex & WS_EX_TOOLWINDOW) == 0
+                && (style & WS_CAPTION) != 0
+                && !ttl.is_empty()
+                && ttl != "KakaoTalkUI"
+            {
+                scan.hidden_iconic_windows.push(hwnd);
+            }
+        }
+        1
+    }
+}
+
+fn scan_kakao_windows(pid: DWORD) -> WindowScan {
+    let mut scan = WindowScan {
+        pid,
+        any_active_visible: false,
+        exact_main_hwnd: None,
+        prefix_main_hwnd: None,
+        qt_tray_hwnd: None,
+        all_hwnds: Vec::new(),
+        z_counter: 0,
+        visible_user_windows: Vec::new(),
+        hidden_iconic_windows: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(enum_win_cb, &mut scan as *mut WindowScan as LPARAM);
+    }
+    scan
+}
+
+impl WindowScan {
+    fn main_hwnd(&self) -> Option<HWND> {
+        self.exact_main_hwnd.or(self.prefix_main_hwnd)
+    }
+
+    fn visible_chats(&self) -> Vec<HWND> {
+        let mh = self.main_hwnd();
+        self.visible_user_windows
+            .iter()
+            .filter_map(|&(h, _)| if Some(h) != mh { Some(h) } else { None })
+            .collect()
+    }
+
+    fn hidden_iconic_chats(&self) -> Vec<HWND> {
+        let mh = self.main_hwnd();
+        self.hidden_iconic_windows
+            .iter()
+            .copied()
+            .filter(|&h| Some(h) != mh)
+            .collect()
+    }
+
+    fn main_is_above_chats(&self) -> bool {
+        let mh = match self.main_hwnd() {
+            Some(h) => h,
+            None => return false,
+        };
+        let main_z = self.visible_user_windows.iter().find(|&&(h, _)| h == mh).map(|&(_, z)| z);
+        let first_chat_z = self.visible_user_windows.iter().find(|&&(h, _)| h != mh).map(|&(_, z)| z);
+        match (main_z, first_chat_z) {
+            (Some(mz), Some(cz)) => mz < cz,
+            (Some(_), None) => true,
+            _ => false,
+        }
+    }
+}
+
+fn set_eco_qos(pid: DWORD, enable: bool) {
+    unsafe {
+        let h = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+        if !h.is_null() {
+            let state = PROCESS_POWER_THROTTLING_STATE {
+                version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                state_mask: if enable { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+            };
+            SetProcessInformation(
+                h,
+                PROCESS_POWER_THROTTLING,
+                &state as *const _ as *const c_void,
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as DWORD,
+            );
+            CloseHandle(h);
+        }
+    }
+}
+
+fn trim_working_set(pid: DWORD) {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, 0, pid);
+        if !h.is_null() {
+            EmptyWorkingSet(h);
+            CloseHandle(h);
+        }
+    }
+}
+
+fn trim_self() {
+    unsafe {
+        EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+fn clean_webview2_bloat_dirs(base_dir: &Path) {
+    let local_app = match env::var_os("LOCALAPPDATA") {
+        Some(v) => PathBuf::from(v),
+        None => return,
+    };
+    let users_dir = local_app.join(r"Kakao\Talk\users");
+    let entries = match fs::read_dir(&users_dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let targets = ["Subresource Filter", "component_crx_cache", "Speech Recognition", "hyphen-data"];
+    for entry in entries.flatten() {
+        let eb = entry.path().join(r"wv\EBWebView");
+        if eb.is_dir() {
+            for t in &targets {
+                let p = eb.join(t);
+                if p.is_dir() && fs::remove_dir_all(&p).is_ok() {
+                    log_line(base_dir, &format!("Cleaned WebView2 bloat dir: {}", p.display()));
+                }
+            }
+        }
+    }
+}
+
+// Graceful SQLCipher WAL-safe shutdown: WM_CLOSE -> wait 4s -> TerminateProcess fallback
+fn stop_existing_kakao_gracefully(base_dir: &Path) {
+    for (pid, _) in list_processes_by_name("kakaotalkui.exe") {
+        let scan = scan_kakao_windows(pid);
+        for hwnd in &scan.all_hwnds {
+            unsafe {
+                PostMessageW(*hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        unsafe {
+            let h = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, 0, pid);
+            if !h.is_null() {
+                let wr = WaitForSingleObject(h, 4000);
+                if wr != WAIT_OBJECT_0 {
+                    log_line(base_dir, &format!("KakaoTalkUI (pid={}) did not exit within 4s after WM_CLOSE; terminating", pid));
+                    for wv in find_descendant_wv2_pids(pid) {
+                        let hw = OpenProcess(PROCESS_TERMINATE, 0, wv);
+                        if !hw.is_null() {
+                            TerminateProcess(hw, 0);
+                            CloseHandle(hw);
+                        }
+                    }
+                    TerminateProcess(h, 0);
+                    WaitForSingleObject(h, 2500);
+                } else {
+                    log_line(base_dir, &format!("Gracefully closed KakaoTalkUI (pid={}) via WM_CLOSE", pid));
+                }
+                CloseHandle(h);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Semi-In-App Bottom Banner Cover v2.1 (WS_CHILD locked to parent + Dedicated UI Thread!)
+// - Dedicated Normal-priority UI thread (zero file/reg/sleep I/O -> no cross-process input stall)
+// - WS_CHILD parented to KakaoTalk QWindow: 100% frame-locked 0-lag movement, native Z-order & animations
+// - Zero RefCell on UI thread (Copy Cell state + re-entrancy guard -> eliminates 0xc0000409 panic)
+// - Native bottom/side resize-edge forwarding from inside cover strip
+// - Watcher-side single-BitBlt sidebar probe (~15x less DWM readback than 1.2s x6 GetPixel)
+// - Automatic fallback to owned WS_POPUP mode (or explicit config cover_mode="popup")
+// ============================================================================
+const CS_VREDRAW: UINT = 0x0001;
+const CS_HREDRAW: UINT = 0x0002;
+const WM_DESTROY: UINT = 0x0002;
+
+struct CoverShared {
+    kakao_pid: DWORD,
+    banner_dip: u32,
+    sidebar_dip: u32,
+    exclude_from_capture: bool,
+    prefer_child: bool,
+    enabled: AtomicBool,
+    suppress_initial_show: AtomicBool,
+    solo_chat_on_notify: AtomicBool,
+    minimize_to_tray: AtomicBool,
+    qt_needs_sync: AtomicBool,
+    self_hiding_until_ms: AtomicU64,
+    allow_main_until_ms: AtomicU64,
+    solo_suppressed_count: AtomicUsize,
+    owner_hwnd: AtomicUsize,
+    logged_in: AtomicBool,
+    dark_mode: AtomicBool,
+    has_sidebar: AtomicBool,
+    probe_requested: AtomicBool,
+    cover_ready: AtomicBool,
+    actual_child_mode: AtomicBool,
+    ctrl_hwnd: AtomicUsize,
+    wake_event: AtomicUsize,
+    ready_event: AtomicUsize,
+}
+
+#[derive(Clone, Copy)]
+struct CoverUiState {
+    owner_hwnd: HWND,
+    cover_hwnd: HWND,
+    ctrl_hwnd: HWND,
+    is_child: bool,
+    visible: bool,
+    dark_mode: bool,
+    topmost: bool,
+    zoomed: bool,
+    sidebar_px: i32,
+    scale_x1000: i32,
+    last_client_w: i32,
+    last_client_h: i32,
+    last_dpi: UINT,
+    last_rect: RECT,
+    in_sync: bool,
+    sync_pending: bool,
+    main_was_hidden: bool,
+    main_auto_shown_ms: u64,
+    last_chat_shown_ms: u64,
+    last_chat_hwnd: HWND,
+    suppress_main_until_ms: u64,
+}
+
+impl Default for CoverUiState {
+    fn default() -> Self {
+        Self {
+            owner_hwnd: ptr::null_mut(),
+            cover_hwnd: ptr::null_mut(),
+            ctrl_hwnd: ptr::null_mut(),
+            is_child: false,
+            visible: false,
+            dark_mode: true,
+            topmost: false,
+            zoomed: false,
+            sidebar_px: 119,
+            scale_x1000: 1000,
+            last_client_w: 0,
+            last_client_h: 0,
+            last_dpi: 0,
+            last_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            in_sync: false,
+            sync_pending: false,
+            main_was_hidden: true,
+            main_auto_shown_ms: 0,
+            last_chat_shown_ms: 0,
+            last_chat_hwnd: ptr::null_mut(),
+            suppress_main_until_ms: 0,
+        }
+    }
+}
+
+thread_local! {
+    static COVER_UI: Cell<CoverUiState> = Cell::new(CoverUiState::default());
+    static COVER_SHARED_PTR: Cell<*const CoverShared> = Cell::new(ptr::null());
+}
+
+fn cover_shared_ref<'a>() -> Option<&'a CoverShared> {
+    let p = COVER_SHARED_PTR.with(|c| c.get());
+    if p.is_null() { None } else { Some(unsafe { &*p }) }
+}
+
+fn signal_watcher_wake(shared: &CoverShared) {
+    let h = shared.wake_event.load(Ordering::Acquire) as HANDLE;
+    if !h.is_null() {
+        unsafe { SetEvent(h); }
+    }
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> DWORD {
+    (r as DWORD) | ((g as DWORD) << 8) | ((b as DWORD) << 16)
+}
+
+fn rgb_l1_dist_bgra(c1: u32, c2: u32) -> i32 {
+    let b1 = (c1 & 0xFF) as i32;
+    let g1 = ((c1 >> 8) & 0xFF) as i32;
+    let r1 = ((c1 >> 16) & 0xFF) as i32;
+    let b2 = (c2 & 0xFF) as i32;
+    let g2 = ((c2 >> 8) & 0xFF) as i32;
+    let r2 = ((c2 >> 16) & 0xFF) as i32;
+    (r1 - r2).abs() + (g1 - g2).abs() + (b1 - b2).abs()
+}
+
+// Single-BitBlt sidebar distinction probe (runs on watcher thread ONLY!).
+// Lock Mode / QR / Login screens have NO 68 DIP left sidebar -> uniform color across sidebar boundary.
+fn probe_foreground_has_sidebar(owner: HWND, banner_dip: u32, sidebar_dip: u32) -> Option<bool> {
+    unsafe {
+        if owner.is_null() || IsWindow(owner) == 0 || IsWindowVisible(owner) == 0 || IsIconic(owner) != 0 {
+            return None;
+        }
+        if GetForegroundWindow() != owner {
+            return None;
+        }
+        let mut frame = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let ok = DwmGetWindowAttribute(
+            owner,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut frame as *mut RECT as *mut c_void,
+            std::mem::size_of::<RECT>() as DWORD,
+        ) == 0;
+        if !ok && GetWindowRect(owner, &mut frame) == 0 {
+            return None;
+        }
+        let dpi = GetDpiForWindow(owner);
+        let scale = if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 };
+        let zoomed = IsZoomed(owner) != 0;
+        let border = if zoomed { 0 } else { (scale * 1.15).round() as i32 };
+        let sep_h = (scale * 1.15).round() as i32;
+        let banner_h = (banner_dip as f64 * scale).round() as i32 + sep_h;
+        let side_px = (sidebar_dip as f64 * scale).round() as i32;
+        let target_top = frame.bottom - border - banner_h;
+
+        let x_side = frame.left + (5.0 * scale).round() as i32;
+        let x_main = frame.left + side_px + (6.0 * scale).round() as i32;
+        let raw_ys = [
+            frame.top + (60.0 * scale).round() as i32,
+            frame.top + (200.0 * scale).round() as i32,
+            target_top - (16.0 * scale).round() as i32,
+        ];
+        let mut ys = [0i32; 3];
+        let mut y_count = 0usize;
+        for &y in &raw_ys {
+            if y > frame.top + 24 && y < target_top - 4 {
+                ys[y_count] = y;
+                y_count += 1;
+            }
+        }
+        if y_count < 2 || x_main <= x_side {
+            return None;
+        }
+        let mut min_y = ys[0];
+        let mut max_y = ys[0];
+        for &y in &ys[1..y_count] {
+            if y < min_y { min_y = y; }
+            if y > max_y { max_y = y; }
+        }
+        let bw = x_main - x_side + 1;
+        let bh = max_y - min_y + 1;
+        if bw < 4 || bw > 512 || bh < 4 || bh > 4096 {
+            return None;
+        }
+
+        let screen_dc = GetDC(ptr::null_mut());
+        if screen_dc.is_null() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            ReleaseDC(ptr::null_mut(), screen_dc);
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmi_header: BITMAPINFOHEADER {
+                bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as DWORD,
+                bi_width: bw,
+                bi_height: -bh, // top-down DIB
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: BI_RGB,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0],
+        };
+        let mut bits: *mut c_void = ptr::null_mut();
+        let hbmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        let mut result = None;
+        if !hbmp.is_null() && !bits.is_null() {
+            let old = SelectObject(mem_dc, hbmp);
+            if BitBlt(mem_dc, 0, 0, bw, bh, screen_dc, x_side, min_y, SRCCOPY) != 0 {
+                let pixels = bits as *const u32;
+                let dx = (x_main - x_side) as usize;
+                let stride = bw as usize;
+                let total = stride * (bh as usize);
+                let mut distinct_pairs = 0;
+                for &y in &ys[..y_count] {
+                    let row = (y - min_y) as usize;
+                    let idx1 = row * stride;
+                    let idx2 = idx1 + dx;
+                    if idx2 < total {
+                        let c1 = *pixels.add(idx1);
+                        let c2 = *pixels.add(idx2);
+                        if rgb_l1_dist_bgra(c1, c2) >= 12 {
+                            distinct_pairs += 1;
+                        }
+                    }
+                }
+                result = Some(distinct_pairs >= 2);
+            }
+            SelectObject(mem_dc, old);
+            DeleteObject(hbmp);
+        }
+        DeleteDC(mem_dc);
+        ReleaseDC(ptr::null_mut(), screen_dc);
+        result
+    }
+}
+
+fn hit_test_cover_resize_edge(hwnd: HWND, st: CoverUiState) -> isize {
+    if !st.is_child || st.zoomed {
+        return HTCLIENT;
+    }
+    unsafe {
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetClientRect(hwnd, &mut rc) == 0 {
+            return HTCLIENT;
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 || ScreenToClient(hwnd, &mut pt) == 0 {
+            return HTCLIENT;
+        }
+        let w = rc.right;
+        let h = rc.bottom;
+        let scale = (st.scale_x1000 as f64) / 1000.0;
+        let edge = (5.0 * scale).round().max(4.0) as i32;
+        let corner = (12.0 * scale).round().max(8.0) as i32;
+        if pt.y >= h - edge {
+            if pt.x <= corner {
+                HTBOTTOMLEFT
+            } else if pt.x >= w - corner {
+                HTBOTTOMRIGHT
+            } else {
+                HTBOTTOM
+            }
+        } else if pt.x <= edge {
+            HTLEFT
+        } else if pt.x >= w - edge {
+            HTRIGHT
+        } else {
+            HTCLIENT
+        }
+    }
+}
+
+fn apply_bottom_rounded_rgn(hwnd: HWND, w: i32, h: i32, radius_px: i32, zoomed: bool) {
+    unsafe {
+        if zoomed {
+            SetWindowRgn(hwnd, ptr::null_mut(), 0);
+            return;
+        }
+        let r = radius_px.max(2).min(h / 2).min(w / 2);
+        let rgn_round = CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2);
+        let rgn_top = CreateRectRgn(0, 0, w + 1, (h - r).max(1));
+        let rgn_out = CreateRectRgn(0, 0, 1, 1);
+        CombineRgn(rgn_out, rgn_round, rgn_top, RGN_OR);
+        DeleteObject(rgn_round);
+        DeleteObject(rgn_top);
+        // redraw = 0 -> never triggers synchronous re-entrant WM_PAINT; caller invalidates cleanly
+        if SetWindowRgn(hwnd, rgn_out, 0) == 0 {
+            DeleteObject(rgn_out);
+        }
+    }
+}
+
+fn detach_and_destroy_cover(st: &mut CoverUiState) {
+    let cover = st.cover_hwnd;
+    let was_child = st.is_child;
+    st.cover_hwnd = ptr::null_mut();
+    st.visible = false;
+    st.is_child = false;
+    st.last_client_w = 0;
+    st.last_client_h = 0;
+    st.last_dpi = 0;
+    st.last_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    COVER_UI.with(|c| c.set(*st));
+    if !cover.is_null() && unsafe { IsWindow(cover) } != 0 {
+        unsafe {
+            ShowWindow(cover, SW_HIDE);
+            if was_child {
+                // Detach cross-process child before destroying so input queue detaches cleanly
+                SetParent(cover, HWND_MESSAGE);
+            }
+            DestroyWindow(cover);
+        }
+    }
+}
+
+fn ensure_cover_window_ui(st: &mut CoverUiState, desired_owner: HWND, shared: &CoverShared) {
+    let need_recreate = st.owner_hwnd != desired_owner
+        || (!st.cover_hwnd.is_null() && unsafe { IsWindow(st.cover_hwnd) } == 0)
+        || (st.cover_hwnd.is_null() && !desired_owner.is_null());
+
+    if !need_recreate {
+        return;
+    }
+
+    detach_and_destroy_cover(st);
+    st.owner_hwnd = desired_owner;
+    st.topmost = false;
+    st.zoomed = false;
+    COVER_UI.with(|c| c.set(*st));
+
+    if desired_owner.is_null() || unsafe { IsWindow(desired_owner) } == 0 {
+        return;
+    }
+
+    let cls_name = to_wide("KakaoLightBannerCover");
+    let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+
+    let mut hwnd: HWND = ptr::null_mut();
+    let mut is_child = false;
+
+    if shared.prefer_child {
+        let ch = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                cls_name.as_ptr(),
+                ptr::null(),
+                WS_CHILD | WS_CLIPSIBLINGS,
+                0,
+                0,
+                1,
+                1,
+                desired_owner,
+                ptr::null_mut(),
+                hinst,
+                ptr::null_mut(),
+            )
+        };
+        if !ch.is_null() && unsafe { GetParent(ch) } == desired_owner {
+            hwnd = ch;
+            is_child = true;
+        } else if !ch.is_null() {
+            unsafe { DestroyWindow(ch); }
+        }
+    }
+
+    if hwnd.is_null() {
+        hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                cls_name.as_ptr(),
+                ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                desired_owner,
+                ptr::null_mut(),
+                hinst,
+                ptr::null_mut(),
+            )
+        };
+        is_child = false;
+        if !hwnd.is_null() && shared.exclude_from_capture {
+            unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE); }
+        }
+    }
+
+    shared.actual_child_mode.store(is_child, Ordering::Release);
+    shared.cover_ready.store(!hwnd.is_null(), Ordering::Release);
+    st.cover_hwnd = hwnd;
+    st.is_child = is_child;
+    st.visible = false;
+    st.last_client_w = 0;
+    st.last_client_h = 0;
+    st.last_dpi = 0;
+    st.last_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    st.main_was_hidden = unsafe { IsWindowVisible(desired_owner) == 0 || IsIconic(desired_owner) != 0 };
+    st.main_auto_shown_ms = 0;
+    st.suppress_main_until_ms = 0;
+    COVER_UI.with(|c| c.set(*st));
+}
+
+fn sync_cover_ui(force_geometry: bool) {
+    let shared = match cover_shared_ref() {
+        Some(s) => s,
+        None => return,
+    };
+
+    let mut st = COVER_UI.with(|c| c.get());
+    if st.in_sync {
+        st.sync_pending = true;
+        COVER_UI.with(|c| c.set(st));
+        return;
+    }
+    st.in_sync = true;
+    st.sync_pending = false;
+    COVER_UI.with(|c| c.set(st));
+
+    let desired_owner = shared.owner_hwnd.load(Ordering::Acquire) as HWND;
+    let cover_enabled = shared.enabled.load(Ordering::Acquire);
+    if !cover_enabled {
+        if !st.cover_hwnd.is_null() {
+            detach_and_destroy_cover(&mut st);
+            shared.cover_ready.store(false, Ordering::Release);
+        }
+        if st.owner_hwnd != desired_owner {
+            st.owner_hwnd = desired_owner;
+            st.main_was_hidden = desired_owner.is_null()
+                || unsafe { IsWindowVisible(desired_owner) == 0 || IsIconic(desired_owner) != 0 };
+            st.main_auto_shown_ms = 0;
+            st.suppress_main_until_ms = 0;
+            COVER_UI.with(|c| c.set(st));
+        }
+    } else {
+        ensure_cover_window_ui(&mut st, desired_owner, shared);
+    }
+
+    let owner = st.owner_hwnd;
+    let cover = st.cover_hwnd;
+
+    if !owner.is_null() {
+        let owner_shown = unsafe {
+            IsWindow(owner) != 0 && IsWindowVisible(owner) != 0 && IsIconic(owner) == 0
+        };
+        if !owner_shown {
+            st.main_was_hidden = true;
+            COVER_UI.with(|c| c.set(st));
+        }
+        if !cover.is_null() && unsafe { IsWindow(cover) } != 0 {
+            let should_show = cover_enabled
+                && owner_shown
+                && shared.logged_in.load(Ordering::Acquire)
+                && shared.has_sidebar.load(Ordering::Acquire);
+
+            if !should_show {
+                if st.visible {
+                    st.visible = false;
+                    COVER_UI.with(|c| c.set(st));
+                    unsafe { ShowWindow(cover, SW_HIDE); }
+                }
+            } else {
+            let mut client_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let has_client = unsafe { GetClientRect(owner, &mut client_rc) } != 0;
+            let dpi = unsafe { GetDpiForWindow(owner) };
+            let zoomed = unsafe { IsZoomed(owner) != 0 };
+            let dark = shared.dark_mode.load(Ordering::Acquire);
+
+            // FAST PATH for WS_CHILD during pure drag/move:
+            // Parent & child move atomically in win32k/DWM -> 0 mutating Win32 calls!
+            let fast_noop = st.is_child
+                && st.visible
+                && !force_geometry
+                && has_client
+                && client_rc.right == st.last_client_w
+                && client_rc.bottom == st.last_client_h
+                && dpi == st.last_dpi
+                && zoomed == st.zoomed
+                && dark == st.dark_mode;
+
+            if !fast_noop {
+                let mut frame = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                let ok = unsafe {
+                    DwmGetWindowAttribute(
+                        owner,
+                        DWMWA_EXTENDED_FRAME_BOUNDS,
+                        &mut frame as *mut RECT as *mut c_void,
+                        std::mem::size_of::<RECT>() as DWORD,
+                    ) == 0
+                };
+                if ok || unsafe { GetWindowRect(owner, &mut frame) } != 0 {
+                    let scale = if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 };
+                    let win_w = frame.right - frame.left;
+                    let win_h = frame.bottom - frame.top;
+
+                    let border = if zoomed { 0 } else { (scale * 1.15).round() as i32 };
+                    let sep_h = (scale * 1.15).round() as i32;
+                    let banner_h = (shared.banner_dip as f64 * scale).round() as i32 + sep_h;
+                    let side_px_abs = (shared.sidebar_dip as f64 * scale).round() as i32;
+                    let corner_r = (6.0 * scale).round() as i32;
+
+                    let w_dip = win_w as f64 / scale;
+                    let h_dip = win_h as f64 / scale;
+                    if w_dip < 340.0 || h_dip < 480.0 || banner_h * 100 > win_h * 35 {
+                        if st.visible {
+                            st.visible = false;
+                            COVER_UI.with(|c| c.set(st));
+                            unsafe { ShowWindow(cover, SW_HIDE); }
+                        }
+                    } else {
+                        let screen_left = frame.left + border;
+                        let screen_top = frame.bottom - border - banner_h;
+                        let screen_right = frame.right - border;
+                        let screen_bottom = frame.bottom - border;
+
+                        let (target, rel_side_px) = if st.is_child && has_client {
+                            let cw = client_rc.right.max(1);
+                            let ch = client_rc.bottom.max(1);
+                            let top = (ch - banner_h).max(0);
+                            (
+                                RECT {
+                                    left: 0,
+                                    top,
+                                    right: cw,
+                                    bottom: ch,
+                                },
+                                side_px_abs.min(cw),
+                            )
+                        } else {
+                            let side = (side_px_abs - border).max(0);
+                            (
+                                RECT {
+                                    left: screen_left,
+                                    top: screen_top,
+                                    right: screen_right,
+                                    bottom: screen_bottom,
+                                },
+                                side,
+                            )
+                        };
+
+                        let w = (target.right - target.left).max(1);
+                        let h = (target.bottom - target.top).max(1);
+
+                        if !st.is_child {
+                            let owner_topmost = unsafe {
+                                (GetWindowLongW(owner, GWL_EXSTYLE) as DWORD & WS_EX_TOPMOST) != 0
+                            };
+                            if owner_topmost != st.topmost {
+                                st.topmost = owner_topmost;
+                                COVER_UI.with(|c| c.set(st));
+                                unsafe {
+                                    SetWindowPos(
+                                        cover,
+                                        if owner_topmost { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                    );
+                                }
+                            }
+                        }
+
+                        let mut need_repaint = false;
+                        if dark != st.dark_mode {
+                            st.dark_mode = dark;
+                            need_repaint = true;
+                        }
+                        if rel_side_px != st.sidebar_px {
+                            st.sidebar_px = rel_side_px;
+                            need_repaint = true;
+                        }
+                        st.scale_x1000 = (scale * 1000.0).round() as i32;
+
+                        let was_visible = st.visible;
+                        let size_changed = (target.right - target.left) != (st.last_rect.right - st.last_rect.left)
+                            || (target.bottom - target.top) != (st.last_rect.bottom - st.last_rect.top)
+                            || zoomed != st.zoomed;
+                        let need_move = target != st.last_rect || !was_visible || zoomed != st.zoomed;
+
+                        st.last_client_w = client_rc.right;
+                        st.last_client_h = client_rc.bottom;
+                        st.last_dpi = dpi;
+                        st.last_rect = target;
+                        st.zoomed = zoomed;
+                        st.visible = true;
+                        // Commit state BEFORE calling Win32 APIs so synchronous WM_PAINT reads fresh values!
+                        COVER_UI.with(|c| c.set(st));
+
+                        if need_move {
+                            unsafe {
+                                if st.is_child {
+                                    SetWindowPos(
+                                        cover,
+                                        HWND_TOP,
+                                        target.left,
+                                        target.top,
+                                        w,
+                                        h,
+                                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                    );
+                                } else {
+                                    SetWindowPos(
+                                        cover,
+                                        ptr::null_mut(),
+                                        target.left,
+                                        target.top,
+                                        w,
+                                        h,
+                                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                                    );
+                                }
+                            }
+                            if size_changed || !was_visible {
+                                apply_bottom_rounded_rgn(cover, w, h, corner_r, zoomed);
+                                need_repaint = true;
+                            }
+                        }
+                        if need_repaint {
+                            unsafe { InvalidateRect(cover, ptr::null(), 0); }
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+
+    let mut fin = COVER_UI.with(|c| c.get());
+    fin.in_sync = false;
+    let replay = fin.sync_pending;
+    fin.sync_pending = false;
+    let ctrl = fin.ctrl_hwnd;
+    COVER_UI.with(|c| c.set(fin));
+    if replay && !ctrl.is_null() {
+        unsafe { PostMessageW(ctrl, WM_APP_SYNC, 0, 0); }
+    }
+}
+
+extern "system" fn cover_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => MA_NOACTIVATE,
+        WM_SETCURSOR => {
+            let st = COVER_UI.with(|c| c.get());
+            let ht = hit_test_cover_resize_edge(hwnd, st);
+            let idc = match ht {
+                HTBOTTOM => IDC_SIZENS,
+                HTBOTTOMLEFT => IDC_SIZENESW,
+                HTBOTTOMRIGHT => IDC_SIZENWSE,
+                HTLEFT | HTRIGHT => IDC_SIZEWE,
+                _ => IDC_ARROW,
+            };
+            unsafe {
+                let hcur = LoadCursorW(ptr::null_mut(), idc as *const u16);
+                if !hcur.is_null() {
+                    SetCursor(hcur);
+                }
+            }
+            1
+        }
+        WM_LBUTTONDOWN => {
+            let st = COVER_UI.with(|c| c.get());
+            let owner = st.owner_hwnd;
+            if !owner.is_null() {
+                let ht = hit_test_cover_resize_edge(hwnd, st);
+                if ht != HTCLIENT {
+                    unsafe {
+                        let mut spt = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut spt);
+                        let lp = ((spt.x as u16 as usize) | ((spt.y as u16 as usize) << 16)) as LPARAM;
+                        ReleaseCapture();
+                        SetForegroundWindow(owner);
+                        PostMessageW(owner, WM_NCLBUTTONDOWN, ht as WPARAM, lp);
+                    }
+                } else {
+                    unsafe { SetForegroundWindow(owner); }
+                }
+            }
+            0
+        }
+        WM_RBUTTONDOWN => {
+            let owner = COVER_UI.with(|c| c.get().owner_hwnd);
+            if !owner.is_null() {
+                unsafe { SetForegroundWindow(owner); }
+            }
+            0
+        }
+        WM_SETTINGCHANGE => {
+            if let Some(shared) = cover_shared_ref() {
+                shared.probe_requested.store(true, Ordering::Release);
+                signal_watcher_wake(shared);
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            let ctrl = COVER_UI.with(|c| c.get().ctrl_hwnd);
+            if !ctrl.is_null() {
+                unsafe { PostMessageW(ctrl, WM_APP_SYNC, 1, 0); }
+            }
+            0
+        }
+        WM_DESTROY => {
+            let mut st = COVER_UI.with(|c| c.get());
+            if st.cover_hwnd == hwnd {
+                st.cover_hwnd = ptr::null_mut();
+                st.visible = false;
+                COVER_UI.with(|c| c.set(st));
+            }
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            unsafe {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                GetClientRect(hwnd, &mut rc);
+                let st = COVER_UI.with(|c| c.get());
+                let (c_side, c_main) = if st.dark_mode {
+                    (rgb(49, 49, 49), rgb(34, 34, 34)) // KakaoTalk Dark: #313131 & #222222
+                } else {
+                    (rgb(236, 236, 237), rgb(255, 255, 255)) // KakaoTalk Light: #ECECED & #FFFFFF
+                };
+                let b_side = CreateSolidBrush(c_side);
+                let b_main = CreateSolidBrush(c_main);
+                let r_side = RECT { left: 0, top: 0, right: st.sidebar_px.min(rc.right), bottom: rc.bottom };
+                let r_main = RECT { left: r_side.right, top: 0, right: rc.right, bottom: rc.bottom };
+                FillRect(hdc, &r_side, b_side);
+                FillRect(hdc, &r_main, b_main);
+                DeleteObject(b_side);
+                DeleteObject(b_main);
+                EndPaint(hwnd, &ps);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+extern "system" fn ctrl_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_APP_SYNC => {
+            sync_cover_ui(wparam != 0);
+            0
+        }
+        WM_APP_QUIT => {
+            unsafe { PostQuitMessage(0); }
+            0
+        }
+        WM_SETTINGCHANGE => {
+            if let Some(shared) = cover_shared_ref() {
+                shared.probe_requested.store(true, Ordering::Release);
+                signal_watcher_wake(shared);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn is_kakao_chat_window(hwnd: HWND, owner_hwnd: HWND) -> bool {
+    if hwnd.is_null() || hwnd == owner_hwnd {
+        return false;
+    }
+    unsafe {
+        let mut cls_buf = [0u16; 64];
+        let clen = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), 64);
+        if clen <= 0 {
+            return false;
+        }
+        let cls = from_wide_nul(&cls_buf[..clen as usize]);
+        if !cls.contains("QWindowIcon") {
+            return false;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as DWORD;
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as DWORD;
+        if (ex & WS_EX_TOOLWINDOW) != 0 || (style & WS_CAPTION) == 0 {
+            return false;
+        }
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut rc) == 0 {
+            return false;
+        }
+        let dpi = GetDpiForWindow(hwnd);
+        let scale = if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 };
+        let w_dip = (rc.right - rc.left) as f64 / scale;
+        let h_dip = (rc.bottom - rc.top) as f64 / scale;
+        w_dip >= 240.0 && h_dip >= 240.0
+    }
+}
+
+extern "system" fn cover_win_event_cb(
+    _hook: HWINEVENTHOOK,
+    event: DWORD,
+    hwnd: HWND,
+    id_object: LONG,
+    _id_child: LONG,
+    _tid: DWORD,
+    _time: DWORD,
+) {
+    if id_object != 0 {
+        return;
+    }
+    if event == EVENT_OBJECT_SHOW {
+        if let Some(shared) = cover_shared_ref() {
+            if shared.suppress_initial_show.load(Ordering::Acquire)
+                && shared.logged_in.load(Ordering::Acquire)
+            {
+                let mut cls_buf = [0u16; 64];
+                let clen = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), 64) };
+                let cls = if clen > 0 { from_wide_nul(&cls_buf[..clen as usize]) } else { String::new() };
+                if cls.contains("QWindowIcon") {
+                    let mut ttl_buf = [0u16; 64];
+                    let tlen = unsafe { GetWindowTextW(hwnd, ttl_buf.as_mut_ptr(), 64) };
+                    let ttl = if tlen > 0 { from_wide_nul(&ttl_buf[..tlen as usize]) } else { String::new() };
+                    if is_exact_main_title(&ttl) || is_prefix_main_title(&ttl) {
+                        unsafe { ShowWindow(hwnd, SW_HIDE); }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    if event == EVENT_SYSTEM_FOREGROUND || event == EVENT_OBJECT_SHOW || event == EVENT_SYSTEM_MINIMIZEEND {
+        INSTANT_WAKE_REQUESTED.store(true, Ordering::Release);
+        if let Some(shared) = cover_shared_ref() {
+            shared.probe_requested.store(true, Ordering::Release);
+            signal_watcher_wake(shared);
+        }
+    }
+
+    let mut st = COVER_UI.with(|c| c.get());
+    let now = unsafe { GetTickCount64() };
+    if st.main_auto_shown_ms != 0 && now.saturating_sub(st.main_auto_shown_ms) > 650 {
+        st.main_auto_shown_ms = 0;
+        st.main_was_hidden = false;
+        COVER_UI.with(|c| c.set(st));
+    }
+
+    // Solo-chat-on-notification suppression:
+    // If main window was hidden and pops up within +/-650ms of an individual chat window
+    // without an intentional KakaoLight tray/shortcut open, keep main window hidden!
+    if let Some(shared) = cover_shared_ref() {
+        if shared.solo_chat_on_notify.load(Ordering::Acquire) && !st.owner_hwnd.is_null() {
+            let allow_until = shared.allow_main_until_ms.load(Ordering::Acquire);
+            let user_allowed = now <= allow_until;
+
+            if hwnd != st.owner_hwnd {
+                if event == EVENT_OBJECT_SHOW || event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MINIMIZEEND {
+                    if is_kakao_chat_window(hwnd, st.owner_hwnd) {
+                        st.last_chat_shown_ms = now;
+                        st.last_chat_hwnd = hwnd;
+                        if !user_allowed && st.main_auto_shown_ms != 0 && now.saturating_sub(st.main_auto_shown_ms) <= 650 {
+                            let owner = st.owner_hwnd;
+                            let cover = st.cover_hwnd;
+                            st.main_auto_shown_ms = 0;
+                            st.main_was_hidden = true;
+                            st.suppress_main_until_ms = now + 800;
+                            st.visible = false;
+                            COVER_UI.with(|c| c.set(st));
+                            unsafe {
+                                if !cover.is_null() {
+                                    ShowWindow(cover, SW_HIDE);
+                                }
+                                ShowWindow(owner, SW_HIDE);
+                                SetForegroundWindow(hwnd);
+                            }
+                            shared.solo_suppressed_count.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        COVER_UI.with(|c| c.set(st));
+                    }
+                }
+                return;
+            } else {
+                if event == EVENT_OBJECT_HIDE || event == EVENT_SYSTEM_MINIMIZESTART {
+                    st.main_was_hidden = true;
+                    st.main_auto_shown_ms = 0;
+                    COVER_UI.with(|c| c.set(st));
+                } else if event == EVENT_OBJECT_SHOW || event == EVENT_SYSTEM_MINIMIZEEND {
+                    if user_allowed {
+                        st.main_was_hidden = false;
+                        st.main_auto_shown_ms = 0;
+                        st.suppress_main_until_ms = 0;
+                        COVER_UI.with(|c| c.set(st));
+                    } else if now <= st.suppress_main_until_ms {
+                        let owner = st.owner_hwnd;
+                        let cover = st.cover_hwnd;
+                        let chat_h = st.last_chat_hwnd;
+                        st.visible = false;
+                        COVER_UI.with(|c| c.set(st));
+                        unsafe {
+                            if !cover.is_null() {
+                                ShowWindow(cover, SW_HIDE);
+                            }
+                            ShowWindow(owner, SW_HIDE);
+                            if !chat_h.is_null() && IsWindow(chat_h) != 0 {
+                                SetForegroundWindow(chat_h);
+                            }
+                        }
+                        return;
+                    } else if st.main_was_hidden {
+                        let chat_recent = st.last_chat_shown_ms != 0
+                            && now.saturating_sub(st.last_chat_shown_ms) <= 650
+                            && !st.last_chat_hwnd.is_null()
+                            && unsafe { IsWindow(st.last_chat_hwnd) != 0 && IsWindowVisible(st.last_chat_hwnd) != 0 };
+                        if chat_recent {
+                            let owner = st.owner_hwnd;
+                            let cover = st.cover_hwnd;
+                            let chat_h = st.last_chat_hwnd;
+                            st.main_auto_shown_ms = 0;
+                            st.suppress_main_until_ms = now + 800;
+                            st.visible = false;
+                            COVER_UI.with(|c| c.set(st));
+                            unsafe {
+                                if !cover.is_null() {
+                                    ShowWindow(cover, SW_HIDE);
+                                }
+                                ShowWindow(owner, SW_HIDE);
+                                SetForegroundWindow(chat_h);
+                            }
+                            shared.solo_suppressed_count.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        } else {
+                            st.main_auto_shown_ms = now;
+                            COVER_UI.with(|c| c.set(st));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if st.owner_hwnd.is_null() || st.owner_hwnd != hwnd {
+        return;
+    }
+    if event == EVENT_OBJECT_HIDE || event == EVENT_SYSTEM_MINIMIZESTART {
+        if st.visible && !st.cover_hwnd.is_null() {
+            let cover = st.cover_hwnd;
+            st.visible = false;
+            COVER_UI.with(|c| c.set(st));
+            unsafe { ShowWindow(cover, SW_HIDE); }
+        }
+        if event == EVENT_OBJECT_HIDE {
+            if let Some(shared) = cover_shared_ref() {
+                if now > shared.self_hiding_until_ms.load(Ordering::Acquire) {
+                    // Hidden by KakaoTalk itself (e.g. user clicked 'X') -> Qt6 set visible=false, need 0x8065 sync on next open
+                    shared.qt_needs_sync.store(true, Ordering::Release);
+                }
+            }
+        }
+        if event == EVENT_SYSTEM_MINIMIZESTART {
+            if let Some(shared) = cover_shared_ref() {
+                if shared.minimize_to_tray.load(Ordering::Acquire) {
+                    let owner = st.owner_hwnd;
+                    st.main_was_hidden = true;
+                    st.main_auto_shown_ms = 0;
+                    COVER_UI.with(|c| c.set(st));
+                    shared.self_hiding_until_ms.store(now + 300, Ordering::Release);
+                    unsafe { ShowWindow(owner, SW_HIDE); }
+                }
+            }
+        }
+    } else {
+        if event == EVENT_SYSTEM_MOVESIZEEND {
+            if let Some(shared) = cover_shared_ref() {
+                shared.probe_requested.store(true, Ordering::Release);
+                signal_watcher_wake(shared);
+            }
+        }
+        sync_cover_ui(event == EVENT_SYSTEM_MOVESIZEEND || event == EVENT_SYSTEM_MINIMIZEEND || event == EVENT_OBJECT_SHOW);
+    }
+}
+
+extern "system" fn idle_wake_event_cb(
+    _hook: HWINEVENTHOOK,
+    event: DWORD,
+    _hwnd: HWND,
+    id_object: LONG,
+    _id_child: LONG,
+    _tid: DWORD,
+    _time: DWORD,
+) {
+    if id_object == 0 && (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_OBJECT_SHOW || event == EVENT_SYSTEM_MINIMIZEEND) {
+        INSTANT_WAKE_REQUESTED.store(true, Ordering::Release);
+    }
+}
+
+struct CoverThreadHandle {
+    shared: Arc<CoverShared>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl CoverThreadHandle {
+    fn spawn(pid: DWORD, cfg: &Config, initial_dark: bool, wake_event: HANDLE, suppress_initial_show: bool) -> Option<Self> {
+        let ready_event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if ready_event.is_null() {
+            return None;
+        }
+        let shared = Arc::new(CoverShared {
+            kakao_pid: pid,
+            banner_dip: cfg.banner_height_dip,
+            sidebar_dip: cfg.sidebar_width_dip,
+            exclude_from_capture: cfg.exclude_from_capture,
+            prefer_child: !cfg.cover_mode.eq_ignore_ascii_case("popup"),
+            enabled: AtomicBool::new(cfg.cover_bottom_banner),
+            suppress_initial_show: AtomicBool::new(suppress_initial_show),
+            solo_chat_on_notify: AtomicBool::new(cfg.solo_chat_on_notify),
+            minimize_to_tray: AtomicBool::new(cfg.minimize_to_tray),
+            qt_needs_sync: AtomicBool::new(true),
+            self_hiding_until_ms: AtomicU64::new(0),
+            allow_main_until_ms: AtomicU64::new(0),
+            solo_suppressed_count: AtomicUsize::new(0),
+            owner_hwnd: AtomicUsize::new(0),
+            logged_in: AtomicBool::new(false),
+            dark_mode: AtomicBool::new(initial_dark),
+            has_sidebar: AtomicBool::new(true),
+            probe_requested: AtomicBool::new(false),
+            cover_ready: AtomicBool::new(false),
+            actual_child_mode: AtomicBool::new(false),
+            ctrl_hwnd: AtomicUsize::new(0),
+            wake_event: AtomicUsize::new(wake_event as usize),
+            ready_event: AtomicUsize::new(ready_event as usize),
+        });
+        let s_clone = Arc::clone(&shared);
+        let join = thread::spawn(move || {
+            unsafe {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
+            COVER_SHARED_PTR.with(|c| c.set(Arc::as_ptr(&s_clone)));
+            COVER_UI.with(|c| c.set(CoverUiState {
+                dark_mode: s_clone.dark_mode.load(Ordering::Acquire),
+                ..CoverUiState::default()
+            }));
+
+            let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+            let ctrl_cls = to_wide("KakaoLightCtrlMsg");
+            let cover_cls = to_wide("KakaoLightBannerCover");
+            unsafe {
+                let wc_ctrl = WNDCLASSEXW {
+                    cb_size: std::mem::size_of::<WNDCLASSEXW>() as UINT,
+                    style: 0,
+                    lpfn_wnd_proc: ctrl_wnd_proc,
+                    cb_cls_extra: 0,
+                    cb_wnd_extra: 0,
+                    h_instance: hinst,
+                    h_icon: ptr::null_mut(),
+                    h_cursor: ptr::null_mut(),
+                    hbr_background: ptr::null_mut(),
+                    lpsz_menu_name: ptr::null(),
+                    lpsz_class_name: ctrl_cls.as_ptr(),
+                    h_icon_sm: ptr::null_mut(),
+                };
+                RegisterClassExW(&wc_ctrl);
+
+                let wc_cover = WNDCLASSEXW {
+                    cb_size: std::mem::size_of::<WNDCLASSEXW>() as UINT,
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfn_wnd_proc: cover_wnd_proc,
+                    cb_cls_extra: 0,
+                    cb_wnd_extra: 0,
+                    h_instance: hinst,
+                    h_icon: ptr::null_mut(),
+                    h_cursor: ptr::null_mut(),
+                    hbr_background: ptr::null_mut(),
+                    lpsz_menu_name: ptr::null(),
+                    lpsz_class_name: cover_cls.as_ptr(),
+                    h_icon_sm: ptr::null_mut(),
+                };
+                RegisterClassExW(&wc_cover);
+            }
+
+            let ctrl_hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    ctrl_cls.as_ptr(),
+                    ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    ptr::null_mut(),
+                    hinst,
+                    ptr::null_mut(),
+                )
+            };
+
+            let mut st = COVER_UI.with(|c| c.get());
+            st.ctrl_hwnd = ctrl_hwnd;
+            COVER_UI.with(|c| c.set(st));
+            s_clone.ctrl_hwnd.store(ctrl_hwnd as usize, Ordering::Release);
+
+            let mut hooks: Vec<HWINEVENTHOOK> = Vec::new();
+            unsafe {
+                let h1 = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_LOCATIONCHANGE, ptr::null_mut(), cover_win_event_cb, s_clone.kakao_pid, 0, WINEVENT_OUTOFCONTEXT);
+                if !h1.is_null() { hooks.push(h1); }
+                let h2 = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, ptr::null_mut(), cover_win_event_cb, s_clone.kakao_pid, 0, WINEVENT_OUTOFCONTEXT);
+                if !h2.is_null() { hooks.push(h2); }
+                let h3 = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, ptr::null_mut(), cover_win_event_cb, s_clone.kakao_pid, 0, WINEVENT_OUTOFCONTEXT);
+                if !h3.is_null() { hooks.push(h3); }
+                let h4 = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, ptr::null_mut(), cover_win_event_cb, s_clone.kakao_pid, 0, WINEVENT_OUTOFCONTEXT);
+                if !h4.is_null() { hooks.push(h4); }
+            }
+
+            let ev = s_clone.ready_event.load(Ordering::Acquire) as HANDLE;
+            if !ev.is_null() {
+                unsafe { SetEvent(ev); }
+            }
+
+            if !ctrl_hwnd.is_null() {
+                unsafe {
+                    let mut msg: MSG = std::mem::zeroed();
+                    while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+
+            for hk in hooks {
+                unsafe { UnhookWinEvent(hk); }
+            }
+            let mut st_end = COVER_UI.with(|c| c.get());
+            detach_and_destroy_cover(&mut st_end);
+            if !ctrl_hwnd.is_null() {
+                unsafe { DestroyWindow(ctrl_hwnd); }
+            }
+            s_clone.ctrl_hwnd.store(0, Ordering::Release);
+            COVER_SHARED_PTR.with(|c| c.set(ptr::null()));
+        });
+
+        unsafe {
+            WaitForSingleObject(ready_event, 2000);
+            CloseHandle(ready_event);
+        }
+        shared.ready_event.store(0, Ordering::Release);
+        Some(Self { shared, join: Some(join) })
+    }
+
+    fn notify_sync(&self, force_geometry: bool) {
+        let ctrl = self.shared.ctrl_hwnd.load(Ordering::Acquire) as HWND;
+        if !ctrl.is_null() {
+            unsafe { PostMessageW(ctrl, WM_APP_SYNC, if force_geometry { 1 } else { 0 }, 0); }
+        }
+    }
+
+    fn stop(mut self) {
+        let ctrl = self.shared.ctrl_hwnd.load(Ordering::Acquire) as HWND;
+        if !ctrl.is_null() {
+            unsafe { PostMessageW(ctrl, WM_APP_QUIT, 0, 0); }
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn pump_messages() {
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+// ============================================================================
+// Custom Proxy System Tray Icon (Watcher Thread — zero Cover-thread blocking!)
+// - Left-click: toggle KakaoTalk Main UI + open chat windows (restores Z-order)
+// - Right-click: Toggle / Toggle-Chats / Toggle-Cover / Reload-Icon / Open-Dir / Restart / Quit
+// - Explorer restart resilient via TaskbarCreated broadcast
+// ============================================================================
+const TRAY_ACTION_NONE: u32 = 0;
+const TRAY_ACTION_TOGGLE: u32 = 1;
+const TRAY_ACTION_MENU: u32 = 2;
+const TRAY_ACTION_READD: u32 = 3;
+const TRAY_ACTION_SHOW_FORCE: u32 = 4;
+const TRAY_ACTION_HOTKEY: u32 = 5;
+
+const IDM_TOGGLE: u32 = 1001;
+const IDM_TOGGLE_CHATS: u32 = 1002;
+const IDM_TOGGLE_COVER: u32 = 1003;
+const IDM_RELOAD_ICON: u32 = 1004;
+const IDM_OPEN_DIR: u32 = 1005;
+const IDM_RESTART: u32 = 1006;
+const IDM_QUIT_KAKAO: u32 = 1007;
+const IDM_TOGGLE_SOLO_CHAT: u32 = 1008;
+const IDM_TOGGLE_MIN_TRAY: u32 = 1009;
+const IDM_TOGGLE_NO_FLASH: u32 = 1010;
+const IDM_TOGGLE_HIDE_ORIG_TRAY: u32 = 1011;
+const IDM_TOGGLE_HOTKEY: u32 = 1012;
+
+static TASKBAR_CREATED_MSG: AtomicUsize = AtomicUsize::new(0);
+static SHELL_HOOK_MSG: AtomicUsize = AtomicUsize::new(0);
+static SHELL_HOOK_KAKAO_PID: AtomicUsize = AtomicUsize::new(0);
+static SUPPRESS_FLASH_ENABLED: AtomicBool = AtomicBool::new(true);
+
+thread_local! {
+    static TRAY_PENDING_ACTION: Cell<u32> = Cell::new(TRAY_ACTION_NONE);
+}
+
+extern "system" fn tray_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let sh_msg = SHELL_HOOK_MSG.load(Ordering::Relaxed) as UINT;
+    if sh_msg != 0 && msg == sh_msg && (wparam as DWORD) == HSHELL_FLASH {
+        if SUPPRESS_FLASH_ENABLED.load(Ordering::Acquire) {
+            let target_pid = SHELL_HOOK_KAKAO_PID.load(Ordering::Acquire) as DWORD;
+            let fl_hwnd = lparam as HWND;
+            if target_pid != 0 && !fl_hwnd.is_null() {
+                let mut fl_pid: DWORD = 0;
+                unsafe { GetWindowThreadProcessId(fl_hwnd, &mut fl_pid); }
+                if fl_pid == target_pid {
+                    let fwi = FLASHWINFO {
+                        cb_size: std::mem::size_of::<FLASHWINFO>() as UINT,
+                        hwnd: fl_hwnd,
+                        dw_flags: FLASHW_STOP,
+                        u_count: 0,
+                        dw_timeout: 0,
+                    };
+                    unsafe { FlashWindowEx(&fwi); }
+                }
+            }
+        }
+        return 0;
+    }
+    let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed) as UINT;
+    if tb_msg != 0 && msg == tb_msg {
+        TRAY_PENDING_ACTION.with(|c| c.set(TRAY_ACTION_READD));
+        return 0;
+    }
+    if msg == WM_HOTKEY && (wparam as i32) == HOTKEY_ID_TOGGLE {
+        unsafe { AllowSetForegroundWindow(ASFW_ANY); }
+        TRAY_PENDING_ACTION.with(|c| c.set(TRAY_ACTION_HOTKEY));
+        return 0;
+    }
+    if msg == WM_APP_SHOW_FORCE {
+        TRAY_PENDING_ACTION.with(|c| c.set(TRAY_ACTION_SHOW_FORCE));
+        return 0;
+    }
+    if msg == WM_APP_TRAY {
+        let ev = (lparam as usize & 0xFFFF) as UINT;
+        if ev == WM_LBUTTONUP {
+            // Preserve the taskbar click's foreground activation right immediately
+            unsafe { AllowSetForegroundWindow(ASFW_ANY); }
+            TRAY_PENDING_ACTION.with(|c| c.set(TRAY_ACTION_TOGGLE));
+        } else if ev == WM_RBUTTONUP {
+            TRAY_PENDING_ACTION.with(|c| c.set(TRAY_ACTION_MENU));
+        }
+        return 0;
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn load_tray_icon_handle(base_dir: &Path, icon_cfg: &str, kakao_exe: &Path) -> (HANDLE, bool) {
+    unsafe {
+        let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+        let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+        if !icon_cfg.trim().is_empty() {
+            let raw = PathBuf::from(icon_cfg.trim());
+            let resolved = if raw.is_absolute() { raw } else { base_dir.join(raw) };
+            if resolved.is_file() {
+                let wp = to_wide(&resolved.to_string_lossy());
+                let h = LoadImageW(ptr::null_mut(), wp.as_ptr(), IMAGE_ICON, cx, cy, LR_LOADFROMFILE);
+                if !h.is_null() {
+                    return (h, true);
+                }
+            }
+        }
+        let wk = to_wide(&kakao_exe.to_string_lossy());
+        let mut h_small: HANDLE = ptr::null_mut();
+        if ExtractIconExW(wk.as_ptr(), 0, ptr::null_mut(), &mut h_small, 1) > 0 && !h_small.is_null() {
+            return (h_small, true);
+        }
+        (LoadIconW(ptr::null_mut(), IDI_APPLICATION as *const u16), false)
+    }
+}
+
+fn parse_hotkey_spec(spec: &str) -> Option<(UINT, UINT)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut mods: UINT = 0;
+    let mut vk: UINT = 0;
+    for raw in trimmed.split('+') {
+        let tok = raw.trim().to_ascii_lowercase();
+        if tok.is_empty() {
+            continue;
+        }
+        match tok.as_str() {
+            "alt" => mods |= MOD_ALT,
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "shift" => mods |= MOD_SHIFT,
+            "win" | "meta" | "super" => mods |= MOD_WIN,
+            "space" => vk = 0x20,
+            "tab" => vk = 0x09,
+            "esc" | "escape" => vk = 0x1B,
+            "`" | "grave" | "tilde" => vk = 0xC0,
+            _ => {
+                if tok.len() == 1 {
+                    let b = tok.as_bytes()[0];
+                    if b.is_ascii_lowercase() {
+                        vk = b.to_ascii_uppercase() as UINT;
+                    } else if b.is_ascii_digit() {
+                        vk = b as UINT;
+                    }
+                } else if let Some(rest) = tok.strip_prefix('f') {
+                    if let Ok(n) = rest.parse::<u32>() {
+                        if (1..=24).contains(&n) {
+                            vk = 0x6F + n;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if mods != 0 && vk != 0 {
+        Some((mods | MOD_NOREPEAT, vk))
+    } else {
+        None
+    }
+}
+
+struct TrayIcon {
+    hwnd: HWND,
+    hicon: HANDLE,
+    owns_icon: bool,
+    added: bool,
+    shell_hooked: bool,
+    hotkey_registered: bool,
+    hotkey_spec: String,
+    hotkey_parsed: Option<(UINT, UINT)>,
+}
+
+impl TrayIcon {
+    fn create(
+        base_dir: &Path,
+        icon_cfg: &str,
+        kakao_exe: &Path,
+        kakao_pid: DWORD,
+        suppress_flash: bool,
+        hotkey_spec: &str,
+    ) -> Option<Self> {
+        unsafe {
+            let tb_name = to_wide("TaskbarCreated");
+            let tb_msg = RegisterWindowMessageW(tb_name.as_ptr());
+            TASKBAR_CREATED_MSG.store(tb_msg as usize, Ordering::Relaxed);
+
+            let sh_name = to_wide("SHELLHOOK");
+            let sh_msg = RegisterWindowMessageW(sh_name.as_ptr());
+            SHELL_HOOK_MSG.store(sh_msg as usize, Ordering::Relaxed);
+            SHELL_HOOK_KAKAO_PID.store(kakao_pid as usize, Ordering::Release);
+            SUPPRESS_FLASH_ENABLED.store(suppress_flash, Ordering::Release);
+
+            let hinst = GetModuleHandleW(ptr::null());
+            let cls = to_wide("KakaoLightTrayHost");
+            let wc = WNDCLASSEXW {
+                cb_size: std::mem::size_of::<WNDCLASSEXW>() as UINT,
+                style: 0,
+                lpfn_wnd_proc: tray_wnd_proc,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: hinst,
+                h_icon: ptr::null_mut(),
+                h_cursor: ptr::null_mut(),
+                hbr_background: ptr::null_mut(),
+                lpsz_menu_name: ptr::null(),
+                lpsz_class_name: cls.as_ptr(),
+                h_icon_sm: ptr::null_mut(),
+            };
+            RegisterClassExW(&wc);
+
+            // Top-level hidden WS_POPUP (NOT HWND_MESSAGE) so TaskbarCreated, SHELLHOOK & WM_HOTKEY arrive!
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                cls.as_ptr(),
+                ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                hinst,
+                ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                return None;
+            }
+            let shell_hooked = RegisterShellHookWindow(hwnd) != 0;
+            let hotkey_parsed = parse_hotkey_spec(hotkey_spec);
+            let mut hotkey_registered = false;
+            if let Some((mods, vk)) = hotkey_parsed {
+                if RegisterHotKey(hwnd, HOTKEY_ID_TOGGLE, mods, vk) != 0 {
+                    hotkey_registered = true;
+                    log_line(base_dir, &format!("Registered global toggle hotkey: {}", hotkey_spec));
+                } else {
+                    log_line(base_dir, &format!("Failed to register hotkey '{}' (err={})", hotkey_spec, GetLastError()));
+                }
+            }
+            let (hicon, owns_icon) = load_tray_icon_handle(base_dir, icon_cfg, kakao_exe);
+            let mut tray = Self {
+                hwnd,
+                hicon,
+                owns_icon,
+                added: false,
+                shell_hooked,
+                hotkey_registered,
+                hotkey_spec: hotkey_spec.trim().to_string(),
+                hotkey_parsed,
+            };
+            tray.add_or_modify(NIM_ADD);
+            Some(tray)
+        }
+    }
+
+    fn set_hotkey_enabled(&mut self, enable: bool) -> bool {
+        if enable {
+            if self.hotkey_registered {
+                return true;
+            }
+            if let Some((mods, vk)) = self.hotkey_parsed {
+                if unsafe { RegisterHotKey(self.hwnd, HOTKEY_ID_TOGGLE, mods, vk) } != 0 {
+                    self.hotkey_registered = true;
+                    return true;
+                }
+            }
+            false
+        } else {
+            if self.hotkey_registered {
+                unsafe { UnregisterHotKey(self.hwnd, HOTKEY_ID_TOGGLE); }
+                self.hotkey_registered = false;
+            }
+            false
+        }
+    }
+
+    fn build_nid(&self, flags: UINT) -> NOTIFYICONDATAW {
+        let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        nid.cb_size = std::mem::size_of::<NOTIFYICONDATAW>() as DWORD;
+        nid.hwnd = self.hwnd;
+        nid.u_id = 1;
+        nid.u_flags = flags;
+        nid.u_callback_message = WM_APP_TRAY;
+        nid.h_icon = self.hicon;
+        let tip = to_wide("KakaoLight");
+        let copy_len = tip.len().min(nid.sz_tip.len());
+        nid.sz_tip[..copy_len].copy_from_slice(&tip[..copy_len]);
+        nid
+    }
+
+    fn add_or_modify(&mut self, op: DWORD) {
+        let nid = self.build_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP);
+        let ok = unsafe { Shell_NotifyIconW(op, &nid) } != 0;
+        if op == NIM_ADD && ok {
+            self.added = true;
+        }
+    }
+
+    fn reload_icon(&mut self, base_dir: &Path, icon_cfg: &str, kakao_exe: &Path) {
+        let (new_icon, new_owns) = load_tray_icon_handle(base_dir, icon_cfg, kakao_exe);
+        if !new_icon.is_null() {
+            if self.owns_icon && !self.hicon.is_null() {
+                unsafe { DestroyIcon(self.hicon); }
+            }
+            self.hicon = new_icon;
+            self.owns_icon = new_owns;
+            self.add_or_modify(if self.added { NIM_MODIFY } else { NIM_ADD });
+        }
+    }
+
+    fn show_context_menu(
+        &self,
+        any_shown: bool,
+        toggle_chats: bool,
+        solo_chat_on_notify: bool,
+        minimize_to_tray: bool,
+        suppress_flash: bool,
+        hide_orig_tray: bool,
+        cover_enabled: bool,
+    ) -> u32 {
+        unsafe {
+            let hmenu = CreatePopupMenu();
+            if hmenu.is_null() {
+                return 0;
+            }
+            let toggle_label = if !self.hotkey_spec.is_empty() && self.hotkey_registered {
+                if any_shown {
+                    format!("카카오톡 숨기기\t{}", self.hotkey_spec)
+                } else {
+                    format!("카카오톡 열기\t{}", self.hotkey_spec)
+                }
+            } else if any_shown {
+                "카카오톡 숨기기".to_string()
+            } else {
+                "카카오톡 열기".to_string()
+            };
+            let w_toggle = to_wide(&toggle_label);
+            let w_chats = to_wide("채팅창 함께 토글");
+            let w_solo = to_wide("알림 클릭 시 채팅창만 열기");
+            let w_min = to_wide("메인창 최소화 시 트레이로");
+            let w_flash = to_wide("작업표시줄 깜박임 차단");
+            let w_orig_tray = to_wide("원본 카톡 트레이 숨기기");
+            let w_hotkey = to_wide(&format!(
+                "단축키 사용 ({})",
+                if self.hotkey_spec.is_empty() { "없음" } else { &self.hotkey_spec }
+            ));
+            let w_cover = to_wide("하단 광고 가리기");
+            let w_reload = to_wide("트레이 아이콘 새로고침");
+            let w_dir = to_wide("KakaoLight 폴더 열기");
+            let w_restart = to_wide("카카오톡 재시작");
+            let w_quit = to_wide("카카오톡 종료");
+
+            AppendMenuW(hmenu, MF_STRING, IDM_TOGGLE as usize, w_toggle.as_ptr());
+            SetMenuDefaultItem(hmenu, IDM_TOGGLE, 0);
+            AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+            AppendMenuW(
+                hmenu,
+                MF_STRING | if toggle_chats { MF_CHECKED } else { MF_UNCHECKED },
+                IDM_TOGGLE_CHATS as usize,
+                w_chats.as_ptr(),
+            );
+            AppendMenuW(
+                hmenu,
+                MF_STRING | if solo_chat_on_notify { MF_CHECKED } else { MF_UNCHECKED },
+                IDM_TOGGLE_SOLO_CHAT as usize,
+                w_solo.as_ptr(),
+            );
+            AppendMenuW(
+                hmenu,
+                MF_STRING | if minimize_to_tray { MF_CHECKED } else { MF_UNCHECKED },
+                IDM_TOGGLE_MIN_TRAY as usize,
+                w_min.as_ptr(),
+            );
+            AppendMenuW(
+                hmenu,
+                MF_STRING | if suppress_flash { MF_CHECKED } else { MF_UNCHECKED },
+                IDM_TOGGLE_NO_FLASH as usize,
+                w_flash.as_ptr(),
+            );
+            AppendMenuW(
+                hmenu,
+                MF_STRING | if hide_orig_tray { MF_CHECKED } else { MF_UNCHECKED },
+                IDM_TOGGLE_HIDE_ORIG_TRAY as usize,
+                w_orig_tray.as_ptr(),
+            );
+            if self.hotkey_parsed.is_some() {
+                AppendMenuW(
+                    hmenu,
+                    MF_STRING | if self.hotkey_registered { MF_CHECKED } else { MF_UNCHECKED },
+                    IDM_TOGGLE_HOTKEY as usize,
+                    w_hotkey.as_ptr(),
+                );
+            }
+            AppendMenuW(
+                hmenu,
+                MF_STRING | if cover_enabled { MF_CHECKED } else { MF_UNCHECKED },
+                IDM_TOGGLE_COVER as usize,
+                w_cover.as_ptr(),
+            );
+            AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+            AppendMenuW(hmenu, MF_STRING, IDM_RELOAD_ICON as usize, w_reload.as_ptr());
+            AppendMenuW(hmenu, MF_STRING, IDM_OPEN_DIR as usize, w_dir.as_ptr());
+            AppendMenuW(hmenu, MF_STRING, IDM_RESTART as usize, w_restart.as_ptr());
+            AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+            AppendMenuW(hmenu, MF_STRING, IDM_QUIT_KAKAO as usize, w_quit.as_ptr());
+
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenuEx(
+                hmenu,
+                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_NONOTIFY | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                self.hwnd,
+                ptr::null(),
+            ) as u32;
+            PostMessageW(self.hwnd, WM_NULL, 0, 0);
+            DestroyMenu(hmenu);
+            cmd
+        }
+    }
+}
+
+impl Drop for TrayIcon {
+    fn drop(&mut self) {
+        unsafe {
+            if self.hotkey_registered && !self.hwnd.is_null() {
+                UnregisterHotKey(self.hwnd, HOTKEY_ID_TOGGLE);
+                self.hotkey_registered = false;
+            }
+            if self.shell_hooked && !self.hwnd.is_null() {
+                DeregisterShellHookWindow(self.hwnd);
+                self.shell_hooked = false;
+            }
+            if self.added {
+                let nid = self.build_nid(0);
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+                self.added = false;
+            }
+            if !self.hwnd.is_null() {
+                DestroyWindow(self.hwnd);
+                self.hwnd = ptr::null_mut();
+            }
+            if self.owns_icon && !self.hicon.is_null() {
+                DestroyIcon(self.hicon);
+                self.hicon = ptr::null_mut();
+            }
+        }
+    }
+}
+
+fn bring_to_front_with_focus(tray_hwnd: HWND, target: HWND, target_pid: DWORD) {
+    unsafe {
+        if target.is_null() || IsWindow(target) == 0 {
+            return;
+        }
+        if IsIconic(target) != 0 {
+            ShowWindow(target, SW_RESTORE);
+        } else {
+            ShowWindow(target, SW_SHOW);
+        }
+
+        AllowSetForegroundWindow(target_pid);
+        if !tray_hwnd.is_null() {
+            SetForegroundWindow(tray_hwnd);
+        }
+        BringWindowToTop(target);
+        SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetForegroundWindow(target);
+
+        if GetForegroundWindow() == target {
+            return;
+        }
+
+        // AttachThreadInput bridge to reliably overcome Windows Foreground Lock Timeout
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.is_null() { GetWindowThreadProcessId(fg, ptr::null_mut()) } else { 0 };
+        let tgt_tid = GetWindowThreadProcessId(target, ptr::null_mut());
+
+        let att_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let att_tgt = tgt_tid != 0 && tgt_tid != cur_tid && tgt_tid != fg_tid && AttachThreadInput(cur_tid, tgt_tid, 1) != 0;
+
+        BringWindowToTop(target);
+        SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetForegroundWindow(target);
+        SetActiveWindow(target);
+
+        if att_tgt {
+            AttachThreadInput(cur_tid, tgt_tid, 0);
+        }
+        if att_fg {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+
+        if GetForegroundWindow() != target {
+            let already_topmost = (GetWindowLongW(target, GWL_EXSTYLE) as DWORD & WS_EX_TOPMOST) != 0;
+            if !already_topmost {
+                SetWindowPos(target, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                SetWindowPos(target, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            }
+            SetForegroundWindow(target);
+        }
+    }
+}
+
+// Hide or restore KakaoTalk's own Qt6 system tray icon completely (from both taskbar & overflow `^`)
+// via Win32 NIF_STATE + NIS_HIDDEN (preserves Qt6's tray message HWND so native 0x8065 wake keeps working!).
+fn set_original_kakao_tray_hidden(qt_tray_hwnd: HWND, hide: bool) -> bool {
+    if qt_tray_hwnd.is_null() {
+        return false;
+    }
+    for uid in [0u32, 1u32] {
+        let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        nid.cb_size = std::mem::size_of::<NOTIFYICONDATAW>() as DWORD;
+        nid.hwnd = qt_tray_hwnd;
+        nid.u_id = uid;
+        nid.u_flags = NIF_STATE;
+        nid.dw_state = if hide { NIS_HIDDEN } else { 0 };
+        nid.dw_state_mask = NIS_HIDDEN;
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) } != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// Wake KakaoTalk's main QWindow with 0ms sleep!
+// Posts Qt6's native tray callback (0x8065 / WM_LBUTTONDBLCLK) asynchronously ONLY when Qt6's internal
+// QWindowPrivate::visible may be false (first launch / closed via 'X'), then immediately raises with focus.
+fn wake_main_window_qt_native(
+    tray_hwnd: HWND,
+    qt_tray_hwnd: Option<HWND>,
+    mh: HWND,
+    pid: DWORD,
+    activate: bool,
+    qt_needs_sync: bool,
+) {
+    if qt_needs_sync && unsafe { IsWindowVisible(mh) } == 0 {
+        if let Some(qt_tray) = qt_tray_hwnd {
+            unsafe {
+                AllowSetForegroundWindow(pid);
+                PostMessageW(qt_tray, QT_NOTIFYICON_MSG, 0, WM_LBUTTONDBLCLK as LPARAM);
+            }
+        }
+    }
+    if activate {
+        bring_to_front_with_focus(tray_hwnd, mh, pid);
+    } else {
+        show_window_raised_noactivate(mh);
+    }
+}
+
+fn show_window_raised_noactivate(h: HWND) {
+    unsafe {
+        // SW_SHOWNOACTIVATE cleanly restores normal, maximized, AND minimized+hidden windows without stealing focus
+        ShowWindow(h, SW_SHOWNOACTIVATE);
+        SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
+
+// Hide an individual Qt6 chat window cleanly:
+// First transition to minimized (SW_SHOWMINNOACTIVE) so Qt6 marks QWindow state = Qt::WindowMinimized,
+// then SW_HIDE removes it from taskbar & Alt+Tab while preserving WS_MINIMIZE.
+// That way, double-clicking the room in KakaoTalk or clicking a toast notification natively calls
+// ShowWindow(SW_SHOWNORMAL/SW_RESTORE) and NEVER strands an unreachable hidden chat window!
+fn hide_chat_window_qt_safe(ch: HWND) {
+    unsafe {
+        ShowWindow(ch, SW_SHOWMINNOACTIVE);
+        ShowWindow(ch, SW_HIDE);
+    }
+}
+
+fn save_stashed_chats(base_dir: &Path, pid: DWORD, stashed: &[HWND]) {
+    let p = base_dir.join("stashed_chats.txt");
+    if stashed.is_empty() {
+        let _ = fs::remove_file(&p);
+        return;
+    }
+    let mut out = format!("pid={}\n", pid);
+    for &h in stashed {
+        out.push_str(&format!("0x{:X}\n", h as usize));
+    }
+    let _ = fs::write(&p, out);
+}
+
+fn load_stashed_chats(base_dir: &Path, pid: DWORD) -> Vec<HWND> {
+    let p = base_dir.join("stashed_chats.txt");
+    let text = match fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let mut lines = text.lines();
+    let header = match lines.next() {
+        Some(h) => h.trim(),
+        None => return Vec::new(),
+    };
+    let file_pid = header
+        .strip_prefix("pid=")
+        .and_then(|s| s.parse::<DWORD>().ok())
+        .unwrap_or(0);
+    if file_pid != pid {
+        let _ = fs::remove_file(&p);
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        let s = line.trim();
+        let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+        if let Ok(val) = usize::from_str_radix(hex, 16) {
+            let h = val as HWND;
+            if !h.is_null() && unsafe { IsWindow(h) != 0 && IsWindowVisible(h) == 0 } {
+                let mut wpid: DWORD = 0;
+                unsafe { GetWindowThreadProcessId(h, &mut wpid); }
+                if wpid == pid && !out.contains(&h) {
+                    out.push(h);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn restore_stashed_chats_immediately(stashed_chats: &mut Vec<HWND>, base_dir: &Path, pid: DWORD) {
+    for h in stashed_chats.drain(..).rev() {
+        unsafe {
+            if IsWindow(h) != 0 && IsWindowVisible(h) == 0 {
+                ShowWindow(h, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+    save_stashed_chats(base_dir, pid, stashed_chats);
+}
+
+fn toggle_kakao_windows(
+    pid: DWORD,
+    base_dir: &Path,
+    tray_hwnd: HWND,
+    force_show: bool,
+    toggle_chats: bool,
+    stashed_chats: &mut Vec<HWND>,
+    main_was_front: &mut bool,
+    is_throttled: &mut bool,
+    hidden_since: &mut Option<Instant>,
+    cover_thread: &Option<CoverThreadHandle>,
+) {
+    let scan = scan_kakao_windows(pid);
+    let main_h = scan.main_hwnd();
+    let main_shown = main_h
+        .map(|h| unsafe { IsWindowVisible(h) != 0 && IsIconic(h) == 0 })
+        .unwrap_or(false);
+    let visible_chats = scan.visible_chats();
+
+    // Prune stashed chats that were closed or already shown again (e.g. reopened directly from chat list)
+    stashed_chats.retain(|&h| unsafe { IsWindow(h) != 0 && IsWindowVisible(h) == 0 });
+
+    let any_shown = main_shown || (toggle_chats && !visible_chats.is_empty());
+
+    if any_shown && !force_show {
+        if toggle_chats {
+            *main_was_front = scan.main_is_above_chats();
+        } else {
+            *main_was_front = true;
+        }
+        if let Some(mh) = main_h {
+            if unsafe { IsWindowVisible(mh) != 0 } {
+                if let Some(ref ct) = cover_thread {
+                    ct.shared.self_hiding_until_ms.store(unsafe { GetTickCount64() } + 300, Ordering::Release);
+                }
+                unsafe { ShowWindow(mh, SW_HIDE); }
+            }
+        }
+        if toggle_chats {
+            for &ch in &visible_chats {
+                if !stashed_chats.contains(&ch) {
+                    stashed_chats.push(ch);
+                }
+                hide_chat_window_qt_safe(ch);
+            }
+            save_stashed_chats(base_dir, pid, stashed_chats);
+        }
+        if let Some(ref ct) = cover_thread {
+            ct.notify_sync(false);
+        }
+    } else {
+        if *is_throttled {
+            set_eco_qos(pid, false);
+            for wv in find_descendant_wv2_pids(pid) {
+                set_eco_qos(wv, false);
+            }
+            *is_throttled = false;
+        }
+        *hidden_since = None;
+
+        // Tell cover WinEvent hook this main-window show is intentional (user clicked tray/shortcut)
+        let qt_needs_sync = if let Some(ref ct) = cover_thread {
+            ct.shared.allow_main_until_ms.store(unsafe { GetTickCount64() } + 2000, Ordering::Release);
+            ct.shared.qt_needs_sync.swap(false, Ordering::AcqRel)
+        } else {
+            true
+        };
+
+        if toggle_chats {
+            // Merge any orphaned hidden-iconic chats (our unique KakaoLight-stashed signature)
+            for h in scan.hidden_iconic_chats() {
+                if !stashed_chats.contains(&h) {
+                    stashed_chats.push(h);
+                }
+            }
+        }
+
+        let restored_chats: Vec<HWND> = if toggle_chats {
+            let list: Vec<HWND> = stashed_chats
+                .drain(..)
+                .filter(|&h| unsafe { IsWindow(h) != 0 })
+                .collect();
+            save_stashed_chats(base_dir, pid, stashed_chats);
+            list
+        } else {
+            Vec::new()
+        };
+
+        if *main_was_front || restored_chats.is_empty() {
+            for &ch in restored_chats.iter().rev() {
+                show_window_raised_noactivate(ch);
+            }
+            if let Some(mh) = main_h {
+                wake_main_window_qt_native(tray_hwnd, scan.qt_tray_hwnd, mh, pid, true, qt_needs_sync);
+            } else if let Some(&top_ch) = restored_chats.first() {
+                bring_to_front_with_focus(tray_hwnd, top_ch, pid);
+            }
+        } else {
+            if let Some(mh) = main_h {
+                wake_main_window_qt_native(tray_hwnd, scan.qt_tray_hwnd, mh, pid, false, qt_needs_sync);
+            }
+            if restored_chats.len() > 1 {
+                for &ch in restored_chats[1..].iter().rev() {
+                    show_window_raised_noactivate(ch);
+                }
+            }
+            if let Some(&top_ch) = restored_chats.first() {
+                bring_to_front_with_focus(tray_hwnd, top_ch, pid);
+            }
+        }
+
+        if let Some(ref ct) = cover_thread {
+            ct.notify_sync(true);
+        }
+    }
+}
+
+// ============================================================================
+// Event-Driven Registry Watcher (RegNotifyChangeKeyValue: 0% CPU, <100ms repair)
+// ============================================================================
+struct RegWatch {
+    hkey: HKEY,
+    hevent: HANDLE,
+    subtree: BOOL,
+}
+
+impl RegWatch {
+    fn new(subkey: &str, subtree: bool) -> Option<Self> {
+        unsafe {
+            let mut hkey: HKEY = ptr::null_mut();
+            let sk = to_wide(subkey);
+            if RegOpenKeyExW(HKEY_CURRENT_USER, sk.as_ptr(), 0, KEY_NOTIFY, &mut hkey) != 0 {
+                return None;
+            }
+            let hevent = CreateEventW(ptr::null(), 1, 0, ptr::null());
+            if hevent.is_null() {
+                RegCloseKey(hkey);
+                return None;
+            }
+            let w = Self { hkey, hevent, subtree: if subtree { 1 } else { 0 } };
+            w.arm();
+            Some(w)
+        }
+    }
+
+    fn arm(&self) {
+        unsafe {
+            ResetEvent(self.hevent);
+            let _ = RegNotifyChangeKeyValue(
+                self.hkey,
+                self.subtree,
+                REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+                self.hevent,
+                1,
+            );
+        }
+    }
+}
+
+impl Drop for RegWatch {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.hevent);
+            RegCloseKey(self.hkey);
+        }
+    }
+}
+
+// ============================================================================
+// Watcher Loop
+// ============================================================================
+fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao_root: &Path, kakao_exe: &Path, hide_on_start: bool) {
+    let mutex_name = to_wide("Local\\KakaoLight_Watcher_v2");
+    let h_mutex = unsafe { CreateMutexW(ptr::null(), 1, mutex_name.as_ptr()) };
+    if h_mutex.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if !h_mutex.is_null() {
+            unsafe { CloseHandle(h_mutex) };
+        }
+        return;
+    }
+
+    let h_proc = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h_proc.is_null() {
+        unsafe { CloseHandle(h_mutex) };
+        return;
+    }
+
+    let mut suppress_initial_show = hide_on_start;
+    let wake_event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    let mut idle_hooks: Vec<HWINEVENTHOOK> = Vec::new();
+    let need_event_thread = cfg.cover_bottom_banner
+        || cfg.solo_chat_on_notify
+        || cfg.minimize_to_tray
+        || suppress_initial_show
+        || cfg.tray_icon_enabled;
+    let mut cover_thread = if need_event_thread {
+        let init_dark = if cfg.cover_bottom_banner { resolve_effective_dark_mode() } else { true };
+        CoverThreadHandle::spawn(pid, cfg, init_dark, wake_event, suppress_initial_show)
+    } else {
+        if cfg.idle_trim_enabled {
+            unsafe {
+                let h1 = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, ptr::null_mut(), idle_wake_event_cb, pid, 0, WINEVENT_OUTOFCONTEXT);
+                if !h1.is_null() { idle_hooks.push(h1); }
+                let h2 = SetWinEventHook(EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND, ptr::null_mut(), idle_wake_event_cb, pid, 0, WINEVENT_OUTOFCONTEXT);
+                if !h2.is_null() { idle_hooks.push(h2); }
+                let h3 = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, ptr::null_mut(), idle_wake_event_cb, pid, 0, WINEVENT_OUTOFCONTEXT);
+                if !h3.is_null() { idle_hooks.push(h3); }
+            }
+        }
+        None
+    };
+
+    let mut tray_icon = if cfg.tray_icon_enabled {
+        TrayIcon::create(base_dir, &cfg.tray_icon_path, kakao_exe, pid, cfg.suppress_taskbar_flash, &cfg.toggle_hotkey)
+    } else {
+        None
+    };
+
+    let reg_proto_watch = if cfg.auto_repair_hooks { RegWatch::new(r"Software\Classes\kakaotalk", true) } else { None };
+    let reg_run_watch = if cfg.auto_repair_hooks { RegWatch::new(r"Software\Microsoft\Windows\CurrentVersion\Run", false) } else { None };
+
+    trim_self();
+
+    let mut hidden_since: Option<Instant> = None;
+    let mut is_throttled = false;
+    let mut last_trim = Instant::now();
+    let mut last_repair = Instant::now();
+    let mut last_tick = Instant::now() - Duration::from_secs(10);
+    let mut last_probe = Instant::now() - Duration::from_secs(10);
+    let mut last_tray_toggle = Instant::now() - Duration::from_secs(10);
+    let mut follow_up_probe_at: Option<Instant> = None;
+    let mut logged_cover_mode = false;
+    let mut toggle_chats = cfg.tray_toggle_chats;
+    let mut solo_chat_on_notify = cfg.solo_chat_on_notify;
+    let mut minimize_to_tray = cfg.minimize_to_tray;
+    let mut suppress_flash = cfg.suppress_taskbar_flash;
+    let mut hide_orig_tray = cfg.hide_original_tray && cfg.tray_icon_enabled;
+    let mut hidden_orig_tray_hwnd: HWND = ptr::null_mut();
+    let mut cover_enabled = cfg.cover_bottom_banner;
+    let mut last_solo_suppressed = 0usize;
+    let mut stashed_chats: Vec<HWND> = load_stashed_chats(base_dir, pid);
+    {
+        let init_scan = scan_kakao_windows(pid);
+        for h in init_scan.hidden_iconic_chats() {
+            if !stashed_chats.contains(&h) {
+                stashed_chats.push(h);
+            }
+        }
+        if !stashed_chats.is_empty() {
+            let main_already_shown = init_scan
+                .main_hwnd()
+                .map(|h| unsafe { IsWindowVisible(h) != 0 && IsIconic(h) == 0 })
+                .unwrap_or(false);
+            if main_already_shown || !toggle_chats {
+                let n = stashed_chats.len();
+                restore_stashed_chats_immediately(&mut stashed_chats, base_dir, pid);
+                log_line(base_dir, &format!("Recovered {} orphaned stashed chat window(s) on attach", n));
+            } else {
+                save_stashed_chats(base_dir, pid, &stashed_chats);
+                log_line(base_dir, &format!("Reloaded {} stashed chat window(s) across watcher restart", stashed_chats.len()));
+            }
+        }
+    }
+    let mut main_was_front = true;
+    let mut skip_post_exit_monitor = false;
+    let mut spawn_restart_after_exit = false;
+    let watch_start = Instant::now();
+
+    loop {
+        let mut wait_handles: Vec<HANDLE> = Vec::with_capacity(4);
+        wait_handles.push(h_proc);
+        let wake_idx = if !wake_event.is_null() {
+            let i = wait_handles.len() as DWORD;
+            wait_handles.push(wake_event);
+            Some(i)
+        } else {
+            None
+        };
+        let proto_idx = reg_proto_watch.as_ref().map(|w| { let i = wait_handles.len() as DWORD; wait_handles.push(w.hevent); i });
+        let run_idx = reg_run_watch.as_ref().map(|w| { let i = wait_handles.len() as DWORD; wait_handles.push(w.hevent); i });
+
+        let timeout_ms: DWORD = if suppress_initial_show {
+            100
+        } else if follow_up_probe_at.is_some() {
+            350
+        } else if cover_enabled && watch_start.elapsed() < Duration::from_secs(20) {
+            250
+        } else {
+            1500
+        };
+        let wr = unsafe {
+            MsgWaitForMultipleObjects(wait_handles.len() as DWORD, wait_handles.as_ptr(), 0, timeout_ms, QS_ALLINPUT)
+        };
+        if wr == WAIT_OBJECT_0 {
+            break; // KakaoTalkUI exited
+        }
+        if Some(wr) == wake_idx.map(|i| WAIT_OBJECT_0 + i) {
+            unsafe { ResetEvent(wake_event); }
+        }
+        if Some(wr) == proto_idx.map(|i| WAIT_OBJECT_0 + i) {
+            thread::sleep(Duration::from_millis(80));
+            repair_hooks(self_exe, base_dir, kakao_root, kakao_exe);
+            if let Some(ref w) = reg_proto_watch { w.arm(); }
+            if let Some(ref w) = reg_run_watch { w.arm(); }
+            last_repair = Instant::now();
+        } else if Some(wr) == run_idx.map(|i| WAIT_OBJECT_0 + i) {
+            thread::sleep(Duration::from_millis(80));
+            repair_hooks(self_exe, base_dir, kakao_root, kakao_exe);
+            if let Some(ref w) = reg_run_watch { w.arm(); }
+            if let Some(ref w) = reg_proto_watch { w.arm(); }
+            last_repair = Instant::now();
+        }
+
+        pump_messages();
+
+        // Handle pending custom proxy tray icon actions
+        let tray_act = TRAY_PENDING_ACTION.with(|c| c.replace(TRAY_ACTION_NONE));
+        let tray_hwnd_cur = tray_icon.as_ref().map(|t| t.hwnd).unwrap_or(ptr::null_mut());
+        if tray_act != TRAY_ACTION_NONE {
+            match tray_act {
+                TRAY_ACTION_READD => {
+                    if let Some(ref mut ti) = tray_icon {
+                        ti.add_or_modify(NIM_ADD);
+                    }
+                    // After Explorer restarts, Qt6 re-adds its own tray icon shortly -> reset tracker to re-hide
+                    hidden_orig_tray_hwnd = ptr::null_mut();
+                }
+                TRAY_ACTION_SHOW_FORCE => {
+                    suppress_initial_show = false;
+                    if let Some(ref ct) = cover_thread {
+                        ct.shared.suppress_initial_show.store(false, Ordering::Release);
+                    }
+                    toggle_kakao_windows(
+                        pid,
+                        base_dir,
+                        tray_hwnd_cur,
+                        true,
+                        toggle_chats,
+                        &mut stashed_chats,
+                        &mut main_was_front,
+                        &mut is_throttled,
+                        &mut hidden_since,
+                        &cover_thread,
+                    );
+                    last_tray_toggle = Instant::now();
+                }
+                TRAY_ACTION_HOTKEY => {
+                    // 0ms debounce on global hotkey (MOD_NOREPEAT already blocks key-hold repeat!)
+                    suppress_initial_show = false;
+                    if let Some(ref ct) = cover_thread {
+                        ct.shared.suppress_initial_show.store(false, Ordering::Release);
+                    }
+                    toggle_kakao_windows(
+                        pid,
+                        base_dir,
+                        tray_hwnd_cur,
+                        false,
+                        toggle_chats,
+                        &mut stashed_chats,
+                        &mut main_was_front,
+                        &mut is_throttled,
+                        &mut hidden_since,
+                        &cover_thread,
+                    );
+                }
+                TRAY_ACTION_TOGGLE => {
+                    if last_tray_toggle.elapsed() >= Duration::from_millis(150) {
+                        suppress_initial_show = false;
+                        if let Some(ref ct) = cover_thread {
+                            ct.shared.suppress_initial_show.store(false, Ordering::Release);
+                        }
+                        toggle_kakao_windows(
+                            pid,
+                            base_dir,
+                            tray_hwnd_cur,
+                            false,
+                            toggle_chats,
+                            &mut stashed_chats,
+                            &mut main_was_front,
+                            &mut is_throttled,
+                            &mut hidden_since,
+                            &cover_thread,
+                        );
+                        last_tray_toggle = Instant::now();
+                    }
+                }
+                TRAY_ACTION_MENU => {
+                    let cmd = if let Some(ref ti) = tray_icon {
+                        let scan = scan_kakao_windows(pid);
+                        let main_shown = scan
+                            .main_hwnd()
+                            .map(|h| unsafe { IsWindowVisible(h) != 0 && IsIconic(h) == 0 })
+                            .unwrap_or(false);
+                        let any_shown = main_shown || (toggle_chats && !scan.visible_chats().is_empty());
+                        ti.show_context_menu(any_shown, toggle_chats, solo_chat_on_notify, minimize_to_tray, suppress_flash, hide_orig_tray, cover_enabled)
+                    } else {
+                        0
+                    };
+                    match cmd {
+                        IDM_TOGGLE => {
+                            suppress_initial_show = false;
+                            if let Some(ref ct) = cover_thread {
+                                ct.shared.suppress_initial_show.store(false, Ordering::Release);
+                            }
+                            toggle_kakao_windows(
+                                pid,
+                                base_dir,
+                                tray_hwnd_cur,
+                                false,
+                                toggle_chats,
+                                &mut stashed_chats,
+                                &mut main_was_front,
+                                &mut is_throttled,
+                                &mut hidden_since,
+                                &cover_thread,
+                            );
+                            last_tray_toggle = Instant::now();
+                        }
+                        IDM_TOGGLE_CHATS => {
+                            toggle_chats = !toggle_chats;
+                            if !toggle_chats {
+                                restore_stashed_chats_immediately(&mut stashed_chats, base_dir, pid);
+                            }
+                        }
+                        IDM_TOGGLE_SOLO_CHAT => {
+                            solo_chat_on_notify = !solo_chat_on_notify;
+                            if let Some(ref ct) = cover_thread {
+                                ct.shared.solo_chat_on_notify.store(solo_chat_on_notify, Ordering::Release);
+                            }
+                        }
+                        IDM_TOGGLE_MIN_TRAY => {
+                            minimize_to_tray = !minimize_to_tray;
+                            if let Some(ref ct) = cover_thread {
+                                ct.shared.minimize_to_tray.store(minimize_to_tray, Ordering::Release);
+                            }
+                        }
+                        IDM_TOGGLE_NO_FLASH => {
+                            suppress_flash = !suppress_flash;
+                            SUPPRESS_FLASH_ENABLED.store(suppress_flash, Ordering::Release);
+                        }
+                        IDM_TOGGLE_HIDE_ORIG_TRAY => {
+                            hide_orig_tray = !hide_orig_tray;
+                            let scan = scan_kakao_windows(pid);
+                            if let Some(qt_tray) = scan.qt_tray_hwnd {
+                                if set_original_kakao_tray_hidden(qt_tray, hide_orig_tray) {
+                                    hidden_orig_tray_hwnd = if hide_orig_tray { qt_tray } else { ptr::null_mut() };
+                                }
+                            }
+                        }
+                        IDM_TOGGLE_HOTKEY => {
+                            if let Some(ref mut ti) = tray_icon {
+                                let next = !ti.hotkey_registered;
+                                ti.set_hotkey_enabled(next);
+                            }
+                        }
+                        IDM_TOGGLE_COVER => {
+                            cover_enabled = !cover_enabled;
+                            if cover_enabled && cover_thread.is_none() {
+                                cover_thread = CoverThreadHandle::spawn(pid, cfg, resolve_effective_dark_mode(), wake_event, false);
+                            }
+                            if let Some(ref ct) = cover_thread {
+                                if cover_enabled {
+                                    let scan = scan_kakao_windows(pid);
+                                    let mh = scan.main_hwnd().map(|h| h as usize).unwrap_or(0);
+                                    ct.shared.owner_hwnd.store(mh, Ordering::Release);
+                                    ct.shared.logged_in.store(is_kakao_logged_in(), Ordering::Release);
+                                    ct.shared.dark_mode.store(resolve_effective_dark_mode(), Ordering::Release);
+                                    ct.shared.probe_requested.store(true, Ordering::Release);
+                                    logged_cover_mode = false;
+                                }
+                                ct.shared.enabled.store(cover_enabled, Ordering::Release);
+                                ct.notify_sync(true);
+                            }
+                        }
+                        IDM_RELOAD_ICON => {
+                            if let Some(ref mut ti) = tray_icon {
+                                let fresh = load_config(base_dir);
+                                ti.reload_icon(base_dir, &fresh.tray_icon_path, kakao_exe);
+                            }
+                        }
+                        IDM_OPEN_DIR => {
+                            let _ = Command::new("explorer.exe").arg(base_dir).spawn();
+                        }
+                        IDM_RESTART => {
+                            restore_stashed_chats_immediately(&mut stashed_chats, base_dir, pid);
+                            skip_post_exit_monitor = true;
+                            spawn_restart_after_exit = true;
+                            break;
+                        }
+                        IDM_QUIT_KAKAO => {
+                            restore_stashed_chats_immediately(&mut stashed_chats, base_dir, pid);
+                            skip_post_exit_monitor = true;
+                            drop(tray_icon.take());
+                            if let Some(ct) = cover_thread.take() {
+                                ct.stop();
+                            }
+                            stop_existing_kakao_gracefully(base_dir);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Instant EcoQoS lift on foreground/show WinEvent (<1ms latency!)
+        if is_throttled && INSTANT_WAKE_REQUESTED.swap(false, Ordering::Acquire) {
+            set_eco_qos(pid, false);
+            for wv in find_descendant_wv2_pids(pid) {
+                set_eco_qos(wv, false);
+            }
+            is_throttled = false;
+            hidden_since = None;
+        }
+
+        // Fast event-driven theme & sidebar probe (off the cover UI thread; zero BitBlt when cover is off!)
+        if let Some(ref ct) = cover_thread {
+            let probe_req = ct.shared.probe_requested.swap(false, Ordering::AcqRel);
+            if cover_enabled {
+                let follow_due = follow_up_probe_at.map(|t| Instant::now() >= t).unwrap_or(false);
+                if probe_req || follow_due {
+                    if probe_req {
+                        follow_up_probe_at = Some(Instant::now() + Duration::from_millis(350));
+                    } else {
+                        follow_up_probe_at = None;
+                    }
+                    let owner = ct.shared.owner_hwnd.load(Ordering::Acquire) as HWND;
+                    let mut changed = false;
+                    let logged = is_kakao_logged_in();
+                    if ct.shared.logged_in.swap(logged, Ordering::AcqRel) != logged {
+                        changed = true;
+                    }
+                    let dark = resolve_effective_dark_mode();
+                    if ct.shared.dark_mode.swap(dark, Ordering::AcqRel) != dark {
+                        changed = true;
+                    }
+                    if !owner.is_null() {
+                        if let Some(has_sb) = probe_foreground_has_sidebar(owner, cfg.banner_height_dip, cfg.sidebar_width_dip) {
+                            if ct.shared.has_sidebar.swap(has_sb, Ordering::AcqRel) != has_sb {
+                                changed = true;
+                            }
+                        }
+                    }
+                    last_probe = Instant::now();
+                    if changed {
+                        ct.notify_sync(false);
+                    }
+                }
+            } else {
+                follow_up_probe_at = None;
+            }
+        }
+
+        let min_interval = if suppress_initial_show {
+            Duration::from_millis(100)
+        } else if watch_start.elapsed() < Duration::from_secs(20) {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis(1200)
+        };
+        if last_tick.elapsed() < min_interval {
+            continue;
+        }
+        last_tick = Instant::now();
+
+        let scan = scan_kakao_windows(pid);
+        let logged_now = is_kakao_logged_in();
+
+        // Hide original KakaoTalk tray icon from taskbar & overflow (`^`) once Qt6 registers it
+        if hide_orig_tray {
+            if let Some(qt_tray) = scan.qt_tray_hwnd {
+                if qt_tray != hidden_orig_tray_hwnd {
+                    if set_original_kakao_tray_hidden(qt_tray, true) {
+                        hidden_orig_tray_hwnd = qt_tray;
+                        log_line(base_dir, &format!("Hidden original KakaoTalk tray icon (hwnd=0x{:X}, NIS_HIDDEN)", qt_tray as usize));
+                    }
+                }
+            }
+        }
+
+        // Start-hidden guard: hide auto-opened main window during initial launch (never hides login screen!)
+        if suppress_initial_show {
+            if watch_start.elapsed() >= Duration::from_secs(18) {
+                suppress_initial_show = false;
+                if let Some(ref ct) = cover_thread {
+                    ct.shared.suppress_initial_show.store(false, Ordering::Release);
+                }
+            } else if logged_now {
+                if let Some(mh) = scan.main_hwnd() {
+                    if unsafe { IsWindowVisible(mh) != 0 } {
+                        unsafe { ShowWindow(mh, SW_HIDE); }
+                    }
+                }
+            }
+        }
+
+        if let Some(ref ct) = cover_thread {
+            let new_owner = scan.main_hwnd().map(|h| h as usize).unwrap_or(0);
+            let prev_owner = ct.shared.owner_hwnd.swap(new_owner, Ordering::AcqRel);
+            let logged = logged_now;
+            let prev_logged = ct.shared.logged_in.swap(logged, Ordering::AcqRel);
+            let mut need_sync = prev_owner != new_owner || prev_logged != logged;
+
+            // Periodic theme & Lock-Mode check only every 3s when cover is enabled (zero BitBlt when disabled)
+            if cover_enabled && (last_probe.elapsed() >= Duration::from_secs(3) || prev_owner != new_owner) {
+                let dark = resolve_effective_dark_mode();
+                if ct.shared.dark_mode.swap(dark, Ordering::AcqRel) != dark {
+                    need_sync = true;
+                }
+                if new_owner != 0 {
+                    if let Some(has_sb) = probe_foreground_has_sidebar(new_owner as HWND, cfg.banner_height_dip, cfg.sidebar_width_dip) {
+                        if ct.shared.has_sidebar.swap(has_sb, Ordering::AcqRel) != has_sb {
+                            need_sync = true;
+                        }
+                    }
+                }
+                last_probe = Instant::now();
+            }
+
+            if need_sync {
+                ct.notify_sync(prev_owner != new_owner);
+            }
+            if cover_enabled && !logged_cover_mode && ct.shared.cover_ready.load(Ordering::Acquire) {
+                let is_child = ct.shared.actual_child_mode.load(Ordering::Acquire);
+                log_line(
+                    base_dir,
+                    &format!(
+                        "Attached bottom banner cover (mode={}, requested={}, owner=0x{:X})",
+                        if is_child { "WS_CHILD" } else { "WS_POPUP" },
+                        cfg.cover_mode,
+                        new_owner
+                    ),
+                );
+                logged_cover_mode = true;
+            }
+            let cur_sup = ct.shared.solo_suppressed_count.load(Ordering::Relaxed);
+            if cur_sup != last_solo_suppressed {
+                log_line(base_dir, &format!("Suppressed auto-opened main window on notification chat (count={})", cur_sup));
+                last_solo_suppressed = cur_sup;
+            }
+        }
+
+        if cfg.idle_trim_enabled {
+            if scan.any_active_visible {
+                hidden_since = None;
+                if is_throttled {
+                    set_eco_qos(pid, false);
+                    for wv in find_descendant_wv2_pids(pid) {
+                        set_eco_qos(wv, false);
+                    }
+                    is_throttled = false;
+                }
+            } else {
+                let now = Instant::now();
+                let start = *hidden_since.get_or_insert(now);
+                let idle_secs = now.duration_since(start).as_secs();
+                if idle_secs >= cfg.idle_trim_delay_sec {
+                    if !is_throttled {
+                        set_eco_qos(pid, true);
+                        trim_working_set(pid);
+                        for wv in find_descendant_wv2_pids(pid) {
+                            set_eco_qos(wv, true);
+                            trim_working_set(wv);
+                        }
+                        trim_self();
+                        is_throttled = true;
+                        last_trim = now;
+                    } else if now.duration_since(last_trim).as_secs() >= cfg.idle_trim_reapply_sec {
+                        trim_working_set(pid);
+                        for wv in find_descendant_wv2_pids(pid) {
+                            trim_working_set(wv);
+                        }
+                        trim_self();
+                        last_trim = now;
+                    }
+                }
+            }
+        }
+
+        if cfg.auto_repair_hooks && last_repair.elapsed() >= Duration::from_secs(900) {
+            repair_hooks(self_exe, base_dir, kakao_root, kakao_exe);
+            last_repair = Instant::now();
+        }
+    }
+
+    if !spawn_restart_after_exit {
+        // KakaoTalkUI exited (or watcher exiting cleanly) -> clear stale stashed chat journal
+        save_stashed_chats(base_dir, pid, &[]);
+    }
+    drop(tray_icon);
+    drop(reg_proto_watch);
+    drop(reg_run_watch);
+    for hk in idle_hooks {
+        unsafe { UnhookWinEvent(hk); }
+    }
+    if let Some(ct) = cover_thread {
+        ct.stop();
+    }
+    if !wake_event.is_null() {
+        unsafe { CloseHandle(wake_event); }
+    }
+    unsafe { CloseHandle(h_proc) };
+
+    if spawn_restart_after_exit {
+        unsafe { CloseHandle(h_mutex) };
+        let _ = Command::new(self_exe).arg("--restart").spawn();
+        return;
+    }
+
+    // Extended 90s post-exit monitor to survive slow KakaoTalk self-updates!
+    if cfg.auto_repair_hooks && !skip_post_exit_monitor {
+        for _ in 0..30 {
+            thread::sleep(Duration::from_secs(3));
+            repair_hooks(self_exe, base_dir, kakao_root, kakao_exe);
+            let newer = list_processes_by_name("kakaotalkui.exe");
+            if !newer.is_empty() && newer[0].0 != pid {
+                if let Some(sha) = sha256_file_hex(kakao_exe) {
+                    save_state_journal(base_dir, kakao_exe, &sha);
+                }
+                log_line(base_dir, &format!("Detected post-update/restarted KakaoTalkUI (pid={}), re-attaching watcher with fresh config", newer[0].0));
+                let fresh_cfg = load_config(base_dir);
+                unsafe { CloseHandle(h_mutex) };
+                watch_kakao(newer[0].0, &fresh_cfg, self_exe, base_dir, kakao_root, kakao_exe, fresh_cfg.start_hidden);
+                return;
+            }
+        }
+    }
+
+    unsafe { CloseHandle(h_mutex) };
+}
+
+// ============================================================================
+// --doctor Self-Diagnostic Command (Non-destructive full health report)
+// ============================================================================
+fn run_doctor(self_exe: &Path, base_dir: &Path, kakao_exe: &Path, cfg: &Config) {
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS); }
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!("=== KakaoLight v{} --doctor ===", VERSION_STR));
+    lines.push(format!("Self EXE   : {}", self_exe.display()));
+    lines.push(format!("Kakao EXE  : {} (exists={})", kakao_exe.display(), kakao_exe.exists()));
+    if kakao_exe.exists() {
+        let sz = fs::metadata(kakao_exe).map(|m| m.len()).unwrap_or(0);
+        let sha = sha256_file_hex(kakao_exe).unwrap_or_else(|| "ERR".to_string());
+        lines.push(format!("Kakao Size : {} bytes | SHA-256: {}", sz, sha));
+        save_state_journal(base_dir, kakao_exe, &sha);
+    }
+    let self_str = self_exe.to_string_lossy();
+    let miss_tag = if cfg.auto_repair_hooks { "DRIFT" } else { "PORTABLE" };
+    let run_val = reg_read_sz(r"Software\Microsoft\Windows\CurrentVersion\Run", "Talk").unwrap_or_else(|| "<MISSING>".to_string());
+    lines.push(format!("Run\\Talk   : {} [{}]", run_val, if run_val.contains(self_str.as_ref()) { "OK" } else { miss_tag }));
+    for proto in &HOOKED_PROTOCOLS {
+        let v = reg_read_sz(proto, "").unwrap_or_else(|| "<MISSING>".to_string());
+        let short = proto.split('\\').nth(2).unwrap_or(proto);
+        lines.push(format!("Proto {:9}: {} [{}]", short, v, if v.contains(self_str.as_ref()) { "OK" } else { miss_tag }));
+    }
+    if let Some(roaming) = env::var_os("APPDATA").map(PathBuf::from) {
+        let start_dir = roaming.join(r"Microsoft\Windows\Start Menu\Programs");
+        let main_lnk = ["카카오톡.lnk", "KakaoTalk.lnk"]
+            .iter()
+            .map(|n| start_dir.join(n))
+            .find(|p| p.exists())
+            .unwrap_or_else(|| start_dir.join("카카오톡.lnk"));
+        let t = read_shortcut_target_args(&main_lnk).map(|(p, a)| format!("{} {}", p, a)).unwrap_or_else(|| "<MISSING>".to_string());
+        lines.push(format!("StartMenu  : {} [{}]", t.trim(), if t.to_ascii_lowercase().contains("kakaolight") { "OK" } else { miss_tag }));
+    }
+    if let Some(prof) = env::var_os("USERPROFILE").map(PathBuf::from) {
+        let desk_lnk = ["카카오톡.lnk", "KakaoTalk.lnk"]
+            .iter()
+            .map(|n| prof.join("Desktop").join(n))
+            .find(|p| p.exists())
+            .unwrap_or_else(|| prof.join(r"Desktop\카카오톡.lnk"));
+        let t = read_shortcut_target_args(&desk_lnk).map(|(p, a)| format!("{} {}", p, a)).unwrap_or_else(|| "<MISSING>".to_string());
+        lines.push(format!("Desktop    : {} [{}]", t.trim(), if t.to_ascii_lowercase().contains("kakaolight") { "OK" } else { miss_tag }));
+    }
+    let pdb_present = base_dir.join("KakaoLight.pdb").exists();
+    lines.push(format!("PDB Clean  : {}", if !pdb_present { "OK (no .pdb)" } else { "WARN (.pdb present)" }));
+    let inapp = read_inapp_theme_setting().unwrap_or_else(|| "UNKNOWN".to_string());
+    lines.push(format!("Theme      : talkSetting.db={} | WinDark={} | EffectiveDark={}", inapp, is_windows_dark_mode(), resolve_effective_dark_mode()));
+    lines.push(format!(
+        "Config     : wv2_block={} | font={} | disable_df={} | cover={}({}) | tray={}(chats={}, start_hidden={}, solo_notify={}, min_tray={}, no_flash={}, hide_orig={}, hotkey={}) | idle={}s/{}s | auto_hooks={} | mi_reserve={} | mi_pod={}",
+        cfg.block_webview2, cfg.font_engine, cfg.disable_qml_distancefield, cfg.cover_bottom_banner, cfg.cover_mode,
+        cfg.tray_icon_enabled, cfg.tray_toggle_chats, cfg.start_hidden, cfg.solo_chat_on_notify, cfg.minimize_to_tray, cfg.suppress_taskbar_flash, cfg.hide_original_tray, cfg.toggle_hotkey,
+        cfg.idle_trim_delay_sec, cfg.idle_trim_reapply_sec, cfg.auto_repair_hooks, cfg.mimalloc_arena_reserve, cfg.mimalloc_page_commit_on_demand
+    ));
+    let running = list_processes_by_name("kakaotalkui.exe");
+    lines.push(format!("Running    : KakaoTalkUI count={}", running.len()));
+
+    let report = lines.join("\n") + "\n";
+    let _ = fs::write(base_dir.join("kakaolight_doctor.txt"), &report);
+    print!("{}", report);
+    let _ = std::io::stdout().flush();
+}
+
+fn print_help() {
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS); }
+    println!("KakaoLight v{} - External Zero-Modification Optimizer & UX Launcher for Qt6 KakaoTalk", VERSION_STR);
+    println!();
+    println!("Usage: KakaoLight.exe [OPTIONS]");
+    println!("  (no args)        Launch KakaoTalk with KakaoLight, or attach/focus if already running");
+    println!("  --install        Hook startup (Run\\Talk), kakaotalk:// URLs, and Start Menu/Desktop shortcuts");
+    println!("  --uninstall      Restore 100% stock KakaoTalk registry entries & shortcuts");
+    println!("  --repair         Silently re-apply launch hooks (useful after KakaoTalk updates)");
+    println!("  --restart        Gracefully close KakaoTalk (WM_CLOSE) and relaunch with current config.json");
+    println!("  --attach         Attach watcher/tray/UX features to an already running KakaoTalkUI.exe");
+    println!("  --with-webview   Relaunch temporarily with WebView2 enabled (when block_webview2=true)");
+    println!("  --doctor         Print non-destructive health & configuration report (kakaolight_doctor.txt)");
+    println!("  --version, -V    Print version");
+    println!("  --help, -h       Print this help message");
+    let _ = std::io::stdout().flush();
+}
+
+// ============================================================================
+// Entry Point
+// ============================================================================
+fn main() {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("KakaoLight.exe"));
+    let base_dir = self_exe.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    let cfg = load_config(&base_dir);
+    let (kakao_root, kakao_exe) = kakao_paths(&cfg.kakao_exe_path);
+
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let mut with_webview = false;
+    let mut force_restart = false;
+    let mut install_only = false;
+    let mut repair_only = false;
+    let mut uninstall = false;
+    let mut attach_only = false;
+    let mut doctor_only = false;
+    let mut show_help = false;
+    let mut show_version = false;
+    let mut unsafe_qsg = false;
+    let mut forward_args: Vec<String> = Vec::new();
+
+    for a in &raw_args {
+        match a.as_str() {
+            "--with-webview" => { with_webview = true; force_restart = true; }
+            "--restart" => { force_restart = true; }
+            "--install" => { install_only = true; }
+            "--repair" => { repair_only = true; }
+            "--uninstall" => { uninstall = true; }
+            "--attach" => { attach_only = true; }
+            "--doctor" => { doctor_only = true; }
+            "--help" | "-h" | "/?" => { show_help = true; }
+            "--version" | "-V" => { show_version = true; }
+            "--unsafe-qsg" => { unsafe_qsg = true; }
+            _ => {
+                if is_safe_forward_arg(a) {
+                    forward_args.push(a.clone());
+                } else {
+                    log_line(&base_dir, &format!("Blocked unsafe/unknown CLI arg: {}", a));
+                }
+            }
+        }
+    }
+
+    if show_help {
+        print_help();
+        return;
+    }
+
+    if show_version {
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS); }
+        println!("KakaoLight v{}", VERSION_STR);
+        let _ = std::io::stdout().flush();
+        return;
+    }
+
+    if doctor_only {
+        run_doctor(&self_exe, &base_dir, &kakao_exe, &cfg);
+        return;
+    }
+
+    if uninstall {
+        uninstall_hooks(&base_dir, &kakao_root, &kakao_exe);
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS); }
+        println!("KakaoLight: restored stock KakaoTalk launch hooks -> {}", kakao_exe.display());
+        let _ = std::io::stdout().flush();
+        return;
+    }
+
+    if install_only {
+        if !kakao_exe.exists() {
+            unsafe { AttachConsole(ATTACH_PARENT_PROCESS); }
+            println!("KakaoLight: KakaoTalkUI.exe not found at {}", kakao_exe.display());
+            println!("Set \"kakao_exe_path\" in config.json if installed in a custom folder.");
+            let _ = std::io::stdout().flush();
+            return;
+        }
+        let changed = repair_hooks(&self_exe, &base_dir, &kakao_root, &kakao_exe);
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS); }
+        println!(
+            "KakaoLight v{}: launch hooks {} (Run\\Talk, URL protocols, Start Menu/Desktop shortcuts).",
+            VERSION_STR,
+            if changed { "installed" } else { "already up to date" }
+        );
+        println!("Tip: Set \"auto_repair_hooks\": true in config.json to auto-maintain hooks across KakaoTalk updates.");
+        println!("Run \"KakaoLight.exe --uninstall\" at any time to restore 100% stock KakaoTalk.");
+        let _ = std::io::stdout().flush();
+        return;
+    }
+
+    if repair_only {
+        repair_hooks(&self_exe, &base_dir, &kakao_root, &kakao_exe);
+        return;
+    }
+
+    if cfg.auto_repair_hooks {
+        repair_hooks(&self_exe, &base_dir, &kakao_root, &kakao_exe);
+    }
+
+    if !kakao_exe.exists() {
+        log_line(&base_dir, &format!("KakaoTalkUI.exe not found at {}", kakao_exe.display()));
+        return;
+    }
+
+    let existing = list_processes_by_name("kakaotalkui.exe");
+    if attach_only {
+        if !existing.is_empty() {
+            log_line(&base_dir, &format!("Attached KakaoLight v{} watcher to running KakaoTalkUI (pid={})", VERSION_STR, existing[0].0));
+            watch_kakao(existing[0].0, &cfg, &self_exe, &base_dir, &kakao_root, &kakao_exe, false);
+        }
+        return;
+    }
+
+    if force_restart && !existing.is_empty() {
+        stop_existing_kakao_gracefully(&base_dir);
+    } else if !existing.is_empty() {
+        let existing_pid = existing[0].0;
+        let is_bystartup = forward_args.iter().any(|x| x.eq_ignore_ascii_case("-bystartup"));
+        let has_protocol_arg = forward_args.iter().any(|x| x.contains("://"));
+
+        if is_bystartup {
+            watch_kakao(existing_pid, &cfg, &self_exe, &base_dir, &kakao_root, &kakao_exe, false);
+            return;
+        }
+
+        if !has_protocol_arg {
+            // If our running KakaoLight watcher has a tray host, ask it to wake & restore main+chats with focus
+            let tray_cls = to_wide("KakaoLightTrayHost");
+            let tray_host = unsafe { FindWindowW(tray_cls.as_ptr(), ptr::null()) };
+            if !tray_host.is_null() {
+                unsafe {
+                    AllowSetForegroundWindow(ASFW_ANY);
+                    PostMessageW(tray_host, WM_APP_SHOW_FORCE, 0, 0);
+                }
+                log_line(&base_dir, "Fast-woke running KakaoTalkUI via KakaoLightTrayHost (<2ms)");
+                return;
+            }
+
+            set_eco_qos(existing_pid, false);
+            for wv in find_descendant_wv2_pids(existing_pid) {
+                set_eco_qos(wv, false);
+            }
+            let scan = scan_kakao_windows(existing_pid);
+            if let Some(hwnd) = scan.main_hwnd() {
+                wake_main_window_qt_native(ptr::null_mut(), scan.qt_tray_hwnd, hwnd, existing_pid, true, true);
+                std::thread::sleep(Duration::from_millis(60));
+                if unsafe { IsWindowVisible(hwnd) } != 0 {
+                    log_line(&base_dir, "Fast-woke running KakaoTalkUI (<2ms, skipped 2nd launch) and attaching watcher if none active");
+                    watch_kakao(existing_pid, &cfg, &self_exe, &base_dir, &kakao_root, &kakao_exe, false);
+                    return;
+                }
+            }
+        }
+        let _ = Command::new(&kakao_exe).current_dir(&kakao_root).args(&forward_args).spawn();
+        return;
+    }
+
+    if cfg.clean_webview2_bloat {
+        clean_webview2_bloat_dirs(&base_dir);
+    }
+
+    let has_protocol_arg = forward_args.iter().any(|x| x.contains("://"));
+    let hide_on_start = cfg.start_hidden && !has_protocol_arg;
+    let mut launch_args = forward_args.clone();
+    if hide_on_start
+        && !launch_args.iter().any(|a| {
+            let l = a.to_ascii_lowercase();
+            matches!(l.as_str(), "-bystartup" | "-silent" | "-minimized" | "/bystartup")
+        })
+    {
+        launch_args.push("-bystartup".to_string());
+    }
+
+    let mut cmd = Command::new(&kakao_exe);
+    cmd.current_dir(&kakao_root).args(&launch_args);
+
+    // Verified mimalloc 3.3.2 real v3 options (no deprecated MIMALLOC_EAGER_COMMIT!)
+    cmd.env("MIMALLOC_ARENA_EAGER_COMMIT", "0");
+    cmd.env("MIMALLOC_EAGER_REGION_COMMIT", "0");
+    cmd.env("MIMALLOC_PURGE_DECOMMITS", "1");
+    cmd.env("MIMALLOC_PURGE_DELAY", cfg.mimalloc_purge_delay.to_string());
+    cmd.env("MIMALLOC_RESET_DELAY", cfg.mimalloc_reset_delay.to_string());
+    cmd.env("MIMALLOC_ARENA_PURGE_MULT", cfg.mimalloc_arena_purge_mult.to_string());
+    if cfg.mimalloc_page_commit_on_demand {
+        cmd.env("MIMALLOC_PAGE_COMMIT_ON_DEMAND", "1");
+    }
+    if cfg.mimalloc_page_reclaim_on_free {
+        cmd.env("MIMALLOC_PAGE_RECLAIM_ON_FREE", "1");
+    }
+    if cfg.mimalloc_abandoned_reclaim_on_free {
+        cmd.env("MIMALLOC_ABANDONED_RECLAIM_ON_FREE", "1");
+    }
+    if cfg.mimalloc_arena_reserve > 0 {
+        cmd.env("MIMALLOC_ARENA_RESERVE", cfg.mimalloc_arena_reserve.to_string());
+    }
+
+    // QML DistanceField toggle (Tier 2 HiDPI sharpness option)
+    if cfg.disable_qml_distancefield {
+        cmd.env("QML_DISABLE_DISTANCEFIELD", "1");
+    }
+
+    // Hard-block crash/regression-prone QSG flags unless --unsafe-qsg is explicitly supplied
+    if unsafe_qsg {
+        if !cfg.render_loop.is_empty() { cmd.env("QSG_RENDER_LOOP", &cfg.render_loop); }
+        if cfg.transient_images { cmd.env("QSG_TRANSIENT_IMAGES", "1"); }
+        if !cfg.rhi_backend.is_empty() { cmd.env("QSG_RHI_BACKEND", &cfg.rhi_backend); }
+        if cfg.no_depth_buffer { cmd.env("QSG_NO_DEPTH_BUFFER", "1"); }
+        if cfg.no_stencil_buffer { cmd.env("QSG_NO_STENCIL_BUFFER", "1"); }
+        if cfg.no_vblank_thread { cmd.env("QT_D3D_NO_VBLANK_THREAD", "1"); }
+        if cfg.atlas_width > 0 && cfg.atlas_height > 0 {
+            cmd.env("QSG_ATLAS_WIDTH", cfg.atlas_width.to_string());
+            cmd.env("QSG_ATLAS_HEIGHT", cfg.atlas_height.to_string());
+            cmd.env("QSG_ATLAS_SIZE_LIMIT", cfg.atlas_size_limit.to_string());
+        }
+    }
+
+    // Font engine guard: never allow freetype (degrades HiDPI ClearType) unless --unsafe-qsg
+    if !cfg.font_engine.is_empty() && cfg.font_engine != "directwrite" && cfg.font_engine != "native" {
+        if cfg.font_engine.eq_ignore_ascii_case("freetype") && !unsafe_qsg {
+            log_line(&base_dir, "Blocked font_engine=freetype to preserve HiDPI ClearType");
+        } else {
+            cmd.env("QT_QPA_PLATFORM", format!("windows:fontengine={}", cfg.font_engine));
+        }
+    }
+
+    if cfg.block_webview2 && !with_webview {
+        let empty_dir = base_dir.join("empty_wv2");
+        let _ = fs::create_dir_all(&empty_dir);
+        cmd.env("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", &empty_dir);
+        cmd.env_remove("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+    } else {
+        cmd.env_remove("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER");
+        if !cfg.webview2_diet_args.is_empty() {
+            cmd.env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", &cfg.webview2_diet_args);
+        }
+    }
+
+    match cmd.spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            log_line(
+                &base_dir,
+                &format!(
+                    "Launched KakaoTalkUI via KakaoLight v{} (pid={}, font={}, disable_df={}, wv2_blocked={}, cover={})",
+                    VERSION_STR,
+                    pid,
+                    cfg.font_engine,
+                    cfg.disable_qml_distancefield,
+                    cfg.block_webview2 && !with_webview,
+                    cfg.cover_bottom_banner
+                ),
+            );
+            if let Some(sha) = sha256_file_hex(&kakao_exe) {
+                save_state_journal(&base_dir, &kakao_exe, &sha);
+            }
+            watch_kakao(pid, &cfg, &self_exe, &base_dir, &kakao_root, &kakao_exe, hide_on_start);
+        }
+        Err(e) => {
+            log_line(&base_dir, &format!("Failed to launch KakaoTalkUI: {}", e));
+        }
+    }
+}
