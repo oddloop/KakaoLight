@@ -58,6 +58,7 @@ if ($outParent -and -not (Test-Path $outParent)) {
 
 Write-Host "Compiling KakaoLight with $(rustc --version)..."
 & rustc $rsPath -O -C lto=thin -C debuginfo=0 -C strip=symbols `
+    "--remap-path-prefix=$PSScriptRoot=." `
     -C "link-arg=$resPath" -C "link-arg=/DEBUG:NONE" -o $Output
 if ($LASTEXITCODE -ne 0) {
     throw "rustc failed with exit code $LASTEXITCODE"
