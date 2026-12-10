@@ -33,7 +33,7 @@ type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
 
-const VERSION_STR: &str = "2.3.4";
+const VERSION_STR: &str = "2.3.5";
 
 const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
@@ -3294,6 +3294,7 @@ fn wake_main_window_qt_native(
     mh: HWND,
     pid: DWORD,
     activate: bool,
+    behind: HWND,
     qt_needs_sync: bool,
 ) {
     if qt_needs_sync && unsafe { IsWindowVisible(mh) } == 0 {
@@ -3307,15 +3308,19 @@ fn wake_main_window_qt_native(
     if activate {
         bring_to_front_with_focus(tray_hwnd, mh, pid);
     } else {
-        show_window_raised_noactivate(mh);
+        show_window_behind(mh, behind);
     }
 }
 
-fn show_window_raised_noactivate(h: HWND) {
+// Show/un-minimize a window without stealing focus and anchor it directly behind `after`
+// (which is already our foreground window or part of its Z-order chain).
+// Anchoring to `after` instead of HWND_TOP before foreground activation prevents Windows from
+// burying background-restored windows behind other active desktop applications.
+fn show_window_behind(h: HWND, after: HWND) {
     unsafe {
-        // SW_SHOWNOACTIVATE cleanly restores normal, maximized, AND minimized+hidden windows without stealing focus
         ShowWindow(h, SW_SHOWNOACTIVATE);
-        SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let insert_after = if !after.is_null() && IsWindow(after) != 0 { after } else { HWND_TOP };
+        SetWindowPos(h, insert_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 }
 
@@ -3481,25 +3486,35 @@ fn toggle_kakao_windows(
         };
 
         if *main_was_front || restored_chats.is_empty() {
-            for &ch in restored_chats.iter().rev() {
-                show_window_raised_noactivate(ch);
-            }
+            // Bring frontmost window to foreground FIRST, then anchor remaining windows directly
+            // behind it in front-to-back order so ALL windows rise strictly above other apps!
+            let mut anchor: HWND = ptr::null_mut();
+            let mut rest_start = 0usize;
             if let Some(mh) = main_h {
-                wake_main_window_qt_native(tray_hwnd, scan.qt_tray_hwnd, mh, pid, true, qt_needs_sync);
+                wake_main_window_qt_native(tray_hwnd, scan.qt_tray_hwnd, mh, pid, true, ptr::null_mut(), qt_needs_sync);
+                anchor = mh;
             } else if let Some(&top_ch) = restored_chats.first() {
                 bring_to_front_with_focus(tray_hwnd, top_ch, pid);
+                anchor = top_ch;
+                rest_start = 1;
+            }
+            for &ch in &restored_chats[rest_start..] {
+                show_window_behind(ch, anchor);
+                anchor = ch;
             }
         } else {
-            if let Some(mh) = main_h {
-                wake_main_window_qt_native(tray_hwnd, scan.qt_tray_hwnd, mh, pid, false, qt_needs_sync);
-            }
-            if restored_chats.len() > 1 {
-                for &ch in restored_chats[1..].iter().rev() {
-                    show_window_raised_noactivate(ch);
-                }
-            }
+            let mut anchor: HWND = ptr::null_mut();
             if let Some(&top_ch) = restored_chats.first() {
                 bring_to_front_with_focus(tray_hwnd, top_ch, pid);
+                anchor = top_ch;
+            }
+            for &ch in restored_chats.iter().skip(1) {
+                show_window_behind(ch, anchor);
+                anchor = ch;
+            }
+            if let Some(mh) = main_h {
+                let activate_main = anchor.is_null();
+                wake_main_window_qt_native(tray_hwnd, scan.qt_tray_hwnd, mh, pid, activate_main, anchor, qt_needs_sync);
             }
         }
 
@@ -4352,7 +4367,7 @@ fn main() {
             }
             let scan = scan_kakao_windows(existing_pid);
             if let Some(hwnd) = scan.main_hwnd() {
-                wake_main_window_qt_native(ptr::null_mut(), scan.qt_tray_hwnd, hwnd, existing_pid, true, true);
+                wake_main_window_qt_native(ptr::null_mut(), scan.qt_tray_hwnd, hwnd, existing_pid, true, ptr::null_mut(), true);
                 std::thread::sleep(Duration::from_millis(60));
                 if unsafe { IsWindowVisible(hwnd) } != 0 {
                     log_line(&base_dir, "Fast-woke running KakaoTalkUI (<2ms, skipped 2nd launch) and attaching watcher if none active");
