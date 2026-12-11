@@ -1,7 +1,7 @@
 {
   "kakao_exe_path": "",
   "block_webview2": false,
-  "webview2_diet_args": "--disable-gpu --in-process-gpu --renderer-process-limit=1 --disable-component-update --disable-background-networking --disable-extensions --disable-sync --no-pings --disable-speech-api --disable-features=msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,SpareRendererForSitePerProcess,BackForwardCache --js-flags=--max-old-space-size=32",
+  "webview2_diet_args": "--disable-gpu --renderer-process-limit=1 --disable-component-update --disable-background-networking --disable-extensions --disable-sync --no-pings --disable-speech-api --disable-features=Translate,OptimizationHints,MediaRouter,SpareRendererForSitePerProcess,BackForwardCache --js-flags=--max-old-space-size=32",
   "font_engine": "directwrite",
   "disable_qml_distancefield": false,
   "rhi_backend": "",

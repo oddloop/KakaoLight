@@ -23,10 +23,10 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
 
 ### 외부 경량화 & 메모리 관리
 - **Zero-Modification**: 카카오톡 설치 폴더를 단 1바이트도 건드리지 않고 공식 환경변수와 표준 Win32 API만 사용합니다.
-- **mimalloc 3.x 메모리 튜닝**: `MIMALLOC_PAGE_COMMIT_ON_DEMAND`, `MIMALLOC_PURGE_DECOMMITS`, `MIMALLOC_ARENA_RESERVE` 등으로 불필요한 커밋 메모리를 줄입니다.
-- **WebView2 다이어트 모드 (기본)**: GPU 비활성·단일 렌더러·백그라운드 기능 축소 플래그(`webview2_diet_args`)로 호환성(결제/인증/웹 팝업)은 유지하면서 메모리 부담을 줄입니다.
-  - WebView2 자체를 아예 끄고 싶으면 `config.json`에서 `"block_webview2": true`로 두고, 필요할 때만 `--with-webview`로 띄우면 됩니다.
-- **유휴 상태 EcoQoS & 워킹셋 트림 (`idle_trim_enabled`)**: 모든 창이 숨겨진 뒤 45초가 지나면 EcoQoS와 `EmptyWorkingSet`을 적용하고, 창을 다시 열면 WinEvent로 즉시 해제합니다.
+- **mimalloc 3.x 메모리 튜닝**: `MIMALLOC_PAGE_COMMIT_ON_DEMAND`, `MIMALLOC_PURGE_DECOMMITS`, `MIMALLOC_ARENA_RESERVE` 등으로 실제 커밋 메모리(Private Bytes)를 줄입니다.
+- **WebView2 다이어트 모드 (기본)**: SmartScreen 등 브라우저 보안 기능은 그대로 유지한 채, GPU 비활성·단일 렌더러·백그라운드 부가 기능 축소 플래그(`webview2_diet_args`)로 결제·인증·웹 팝업 호환성과 경량화를 함께 챙깁니다.
+  - WebView2 자체를 아예 띄우지 않으려면 `config.json`에서 `"block_webview2": true`로 두고, 결제/인증 등이 필요할 때만 `--with-webview`로 **순정 WebView2**(커스텀 플래그 없음)로 임시 재시작할 수 있습니다.
+- **유휴 상태 EcoQoS & 워킹셋 양보 (`idle_trim_enabled`)**: 모든 창이 숨겨진 뒤 45초가 지나면 EcoQoS와 `EmptyWorkingSet`을 적용합니다. *(참고: `EmptyWorkingSet`은 가상 커밋을 해제하는 게 아니라 유휴 물리 페이지를 Windows Standby List로 내려 다른 활성 앱에 물리 RAM을 양보하는 동작이며, 창을 다시 열면 WinEvent로 즉시 EcoQoS를 해제합니다.)*
 - **중복 실행 지연 제거**: 이미 떠 있는 상태에서 바로가기를 다시 눌러도 재기동 지연 없이 기존 창을 바로 포커스합니다.
 
 ---
@@ -74,7 +74,7 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
 | `--repair` | 훅/바로가기 조용히 재정비 |
 | `--restart` | 카카오톡을 `WM_CLOSE`로 정상 종료 후 현재 `config.json`으로 재시작 |
 | `--attach` | 실행 중인 `KakaoTalkUI.exe`에 워처/트레이/UX 기능만 부착 |
-| `--with-webview` | `block_webview2: true` 사용 중 WebView2를 임시 허용해 재시작 |
+| `--with-webview` | 커스텀 플래그 없는 순정 WebView2로 임시 재시작 (결제/인증 등 필요 시) |
 | `--doctor` | 경로·훅·설정 자가진단 출력 (`kakaolight_doctor.txt` 저장) |
 | `--version`, `-V` | 버전 출력 |
 | `--help`, `-h` | 도움말 출력 |
@@ -97,8 +97,8 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
 | `minimize_to_tray` | `true` | 메인창 최소화 시 트레이로 숨김 |
 | `suppress_taskbar_flash` | `true` | 카카오톡 창의 작업표시줄 깜박임 차단 |
 | `hide_original_tray` | `true` | 원본 카카오톡 트레이 아이콘 숨김 |
-| `idle_trim_enabled` | `true` | 유휴 상태 EcoQoS + 워킹셋 트림 (기본 45초 대기 / 600초 주기) |
-| `block_webview2` | `false` | `true` 시 WebView2 완전 차단 (필요할 때 `--with-webview` 사용) |
+| `idle_trim_enabled` | `true` | 유휴 상태 EcoQoS + 물리 RAM 워킹셋 양보 (기본 45초 대기 / 600초 주기) |
+| `block_webview2` | `false` | `true` 시 WebView2 완전 차단 (필요할 때 `--with-webview`로 순정 WebView2 재시작) |
 | `auto_repair_hooks` | `false` | `true` 시 기동·업데이트 시 레지스트리/바로가기 훅 자동 유지 |
 | `clean_webview2_bloat` | `false` | `true` 시 기동 전 WebView2 불필요 캐시 디렉터리 정리 |
 

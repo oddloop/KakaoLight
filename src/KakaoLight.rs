@@ -33,7 +33,7 @@ type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
 
-const VERSION_STR: &str = "2.4.0";
+const VERSION_STR: &str = "2.4.1";
 
 const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
@@ -713,7 +713,7 @@ impl Default for Config {
         Self {
             kakao_exe_path: String::new(),
             block_webview2: false,
-            webview2_diet_args: "--disable-gpu --in-process-gpu --renderer-process-limit=1 --disable-component-update --disable-background-networking --disable-extensions --disable-sync --no-pings --disable-speech-api --disable-features=msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,SpareRendererForSitePerProcess,BackForwardCache --js-flags=--max-old-space-size=32".to_string(),
+            webview2_diet_args: "--disable-gpu --renderer-process-limit=1 --disable-component-update --disable-background-networking --disable-extensions --disable-sync --no-pings --disable-speech-api --disable-features=Translate,OptimizationHints,MediaRouter,SpareRendererForSitePerProcess,BackForwardCache --js-flags=--max-old-space-size=32".to_string(),
             font_engine: "directwrite".to_string(),
             disable_qml_distancefield: false,
             rhi_backend: String::new(),
@@ -5088,7 +5088,11 @@ fn main() {
         }
     }
 
-    if cfg.block_webview2 && !with_webview {
+    if with_webview {
+        // Explicit --with-webview: launch 100% stock WebView2 with zero custom flags
+        cmd.env_remove("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER");
+        cmd.env_remove("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+    } else if cfg.block_webview2 {
         let empty_dir = base_dir.join("empty_wv2");
         let _ = fs::create_dir_all(&empty_dir);
         cmd.env("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", &empty_dir);
@@ -5097,6 +5101,8 @@ fn main() {
         cmd.env_remove("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER");
         if !cfg.webview2_diet_args.is_empty() {
             cmd.env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", &cfg.webview2_diet_args);
+        } else {
+            cmd.env_remove("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
         }
     }
 
