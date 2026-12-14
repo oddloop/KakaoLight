@@ -34,6 +34,7 @@
   "suppress_taskbar_flash": true,
   "hide_original_tray": true,
   "toggle_hotkey": "Alt+K",
+  "silent_send_default": false,
   "idle_trim_enabled": true,
   "idle_trim_delay_sec": 45,
   "idle_trim_reapply_sec": 600,
