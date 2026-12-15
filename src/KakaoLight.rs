@@ -11,7 +11,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,7 +35,7 @@ type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
 
-const VERSION_STR: &str = "2.5.1";
+const VERSION_STR: &str = "2.6.0";
 
 const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
@@ -77,15 +77,28 @@ const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 const DWMWA_TRANSITIONS_FORCEDISABLED: DWORD = 3;
 const DWMWA_EXTENDED_FRAME_BOUNDS: DWORD = 9;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: DWORD = 20;
+const DWMWA_WINDOW_CORNER_PREFERENCE: DWORD = 33;
+const DWMWA_BORDER_COLOR: DWORD = 34;
+const DWMWA_BORDER_MARGINS: DWORD = 40;
+const DWMWCP_DEFAULT: i32 = 0;
+const DWMWCP_DONOTROUND: i32 = 1;
+const DWMWA_COLOR_NONE: DWORD = 0xFFFF_FFFE;
+const DWMWA_COLOR_DEFAULT: DWORD = 0xFFFF_FFFF;
 const GWL_STYLE: i32 = -16;
 const GWL_EXSTYLE: i32 = -20;
 
 const WS_POPUP: DWORD = 0x8000_0000;
 const WS_CHILD: DWORD = 0x4000_0000;
+const WS_MINIMIZE: DWORD = 0x2000_0000;
+const WS_VISIBLE: DWORD = 0x1000_0000;
 const WS_CLIPSIBLINGS: DWORD = 0x0400_0000;
+const WS_MAXIMIZE: DWORD = 0x0100_0000;
 const WS_CAPTION: DWORD = 0x00C0_0000;
 const WS_SYSMENU: DWORD = 0x0008_0000;
+const WS_THICKFRAME: DWORD = 0x0004_0000;
 const WS_BORDER: DWORD = 0x0080_0000;
+const DWM_FRAME_WINDOW_STYLES: DWORD = WS_CAPTION | WS_THICKFRAME;
+const WINDOW_STATE_STYLES: DWORD = WS_MINIMIZE | WS_MAXIMIZE | WS_VISIBLE;
 const WS_EX_TOPMOST: DWORD = 0x0000_0008;
 const WS_EX_TRANSPARENT: DWORD = 0x0000_0020;
 const WS_EX_TOOLWINDOW: DWORD = 0x0000_0080;
@@ -124,6 +137,12 @@ const WM_SYSKEYDOWN: UINT = 0x0104;
 const WM_SYSKEYUP: UINT = 0x0105;
 const WM_SYSCHAR: UINT = 0x0106;
 const WM_SYSCOMMAND: UINT = 0x0112;
+const WM_TIMER: UINT = 0x0113;
+const TIMER_ID_CROP_REFRESH: usize = 1;
+const RDW_INVALIDATE: UINT = 0x0001;
+const RDW_ALLCHILDREN: UINT = 0x0080;
+const RDW_UPDATENOW: UINT = 0x0100;
+const RDW_FRAME: UINT = 0x0400;
 const SC_KEYMENU: WPARAM = 0xF100;
 const WM_LBUTTONDOWN: UINT = 0x0201;
 const WM_LBUTTONUP: UINT = 0x0202;
@@ -271,6 +290,14 @@ struct RECT {
     top: LONG,
     right: LONG,
     bottom: LONG,
+}
+
+#[repr(C)]
+struct DWM_MARGINS {
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
 }
 
 #[repr(C)]
@@ -468,6 +495,7 @@ extern "system" {
     fn SetThreadDpiAwarenessContext(value: isize) -> isize;
     fn GetDpiForWindow(hwnd: HWND) -> UINT;
     fn EnumWindows(cb: extern "system" fn(HWND, LPARAM) -> BOOL, lparam: LPARAM) -> BOOL;
+    fn EnumChildWindows(parent: HWND, cb: extern "system" fn(HWND, LPARAM) -> BOOL, lparam: LPARAM) -> BOOL;
     fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut DWORD) -> DWORD;
     fn IsWindow(hwnd: HWND) -> BOOL;
     fn IsWindowVisible(hwnd: HWND) -> BOOL;
@@ -480,6 +508,7 @@ extern "system" {
     fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> BOOL;
     fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> BOOL;
     fn ScreenToClient(hwnd: HWND, pt: *mut POINT) -> BOOL;
+    fn ClientToScreen(hwnd: HWND, pt: *mut POINT) -> BOOL;
     fn GetCursorPos(pt: *mut POINT) -> BOOL;
     fn SetParent(hwnd_child: HWND, hwnd_new_parent: HWND) -> HWND;
     fn GetParent(hwnd: HWND) -> HWND;
@@ -540,8 +569,12 @@ extern "system" {
     fn DefWindowProcW(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
     fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: UINT) -> BOOL;
     fn SetWindowRgn(hwnd: HWND, rgn: HRGN, redraw: BOOL) -> i32;
+    fn GetWindowRgnBox(hwnd: HWND, lprc: *mut RECT) -> i32;
     fn SetWindowDisplayAffinity(hwnd: HWND, affinity: DWORD) -> BOOL;
     fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: BOOL) -> BOOL;
+    fn RedrawWindow(hwnd: HWND, rect: *const RECT, hrgn: HRGN, flags: UINT) -> BOOL;
+    fn SetTimer(hwnd: HWND, id: usize, elapse: UINT, func: *const c_void) -> usize;
+    fn KillTimer(hwnd: HWND, id: usize) -> BOOL;
     fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
     fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> BOOL;
     fn FillRect(hdc: HDC, rc: *const RECT, brush: HBRUSH) -> i32;
@@ -778,7 +811,7 @@ impl Default for Config {
             mimalloc_page_reclaim_on_free: true,
             mimalloc_abandoned_reclaim_on_free: true,
             cover_bottom_banner: false,
-            cover_mode: "child".to_string(),
+            cover_mode: "crop".to_string(),
             banner_height_dip: 100,
             sidebar_width_dip: 68,
             exclude_from_capture: false,
@@ -1598,9 +1631,10 @@ extern "system" fn enum_win_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
             scan.any_active_visible = true;
             let style = GetWindowLongW(hwnd, GWL_STYLE) as DWORD;
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as DWORD;
+            let is_main_candidate = is_exact_main_title(&ttl) || is_prefix_main_title(&ttl);
             if cls.contains("QWindowIcon")
                 && (ex & WS_EX_TOOLWINDOW) == 0
-                && (style & WS_CAPTION) != 0
+                && ((style & WS_CAPTION) != 0 || is_main_candidate)
                 && !ttl.is_empty()
                 && ttl != "KakaoTalkUI"
                 && w >= 220
@@ -1793,7 +1827,16 @@ struct CoverShared {
     sidebar_dip: u32,
     exclude_from_capture: bool,
     prefer_child: bool,
+    block_webview2: bool,
     enabled: AtomicBool,
+    crop_mode: AtomicBool,
+    main_curtain_active: AtomicBool,
+    crop_active: AtomicBool,
+    crop_w: AtomicI32,
+    crop_visible_h: AtomicI32,
+    crop_corner_d: AtomicI32,
+    crop_border_mode: AtomicI32, // 1=dwm_margins, 2=border_none, 3=style_stripped
+    crop_ad_collapsed: AtomicBool,
     suppress_initial_show: AtomicBool,
     solo_chat_on_notify: AtomicBool,
     minimize_to_tray: AtomicBool,
@@ -1839,6 +1882,21 @@ struct CoverUiState {
     last_chat_shown_ms: u64,
     last_chat_hwnd: HWND,
     suppress_main_until_ms: u64,
+    // Main-window bottom ad crop mode state
+    crop_active: bool,
+    crop_style_changed: bool,
+    crop_orig_style: DWORD,
+    crop_border_mode: u8, // 0=unknown, 1=dwm_margins(40), 2=border_none(34), 3=style_strip
+    crop_ad_hwnd: HWND,
+    crop_measured_ad_h: i32,
+    crop_measured_in_client_pad: i32,
+    crop_measured_dpi: UINT,
+    crop_applied_w: i32,
+    crop_applied_h: i32,
+    crop_applied_crop_h: i32,
+    crop_applied_dpi: UINT,
+    crop_applied_zoomed: bool,
+    crop_last_ad_scan_ms: u64,
 }
 
 impl Default for CoverUiState {
@@ -1865,6 +1923,20 @@ impl Default for CoverUiState {
             last_chat_shown_ms: 0,
             last_chat_hwnd: ptr::null_mut(),
             suppress_main_until_ms: 0,
+            crop_active: false,
+            crop_style_changed: false,
+            crop_orig_style: 0,
+            crop_border_mode: 0,
+            crop_ad_hwnd: ptr::null_mut(),
+            crop_measured_ad_h: 0,
+            crop_measured_in_client_pad: 0,
+            crop_measured_dpi: 0,
+            crop_applied_w: 0,
+            crop_applied_h: 0,
+            crop_applied_crop_h: 0,
+            crop_applied_dpi: 0,
+            crop_applied_zoomed: false,
+            crop_last_ad_scan_ms: 0,
         }
     }
 }
@@ -2074,6 +2146,585 @@ fn apply_bottom_rounded_rgn(hwnd: HWND, w: i32, h: i32, radius_px: i32, zoomed: 
     }
 }
 
+// ============================================================================
+// Qt6 Main-Window Bottom Ad Crop Engine (cover_mode = "crop")
+// - Finds & collapses WebView2 ad container (child OR owned Qt6 popup, MOMENT/AdFit)
+// - Crops bottom ad slot cleanly off the main HWND via CreateRoundRectRgn
+// - Tries DWMWA_BORDER_MARGINS (40) first, falls back to stripping WS_CAPTION|WS_THICKFRAME
+//   + DWMWCP_DONOTROUND while preserving WS_MINIMIZE|WS_MAXIMIZE|WS_VISIBLE
+// - Works identically when WebView2 is blocked (banner_height_dip fallback)
+// - Zero-conflict handoff with atomic 0-pixel curtain multi-window restore!
+// ============================================================================
+fn scale_dpi_i32(val: i32, from_dpi: UINT, to_dpi: UINT) -> i32 {
+    if val <= 0 || from_dpi == 0 || to_dpi == 0 || from_dpi == to_dpi {
+        return val;
+    }
+    (((val as i64) * (to_dpi as i64) + (from_dpi as i64) / 2) / (from_dpi as i64)) as i32
+}
+
+fn hwnd_class_name(h: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(h, buf.as_mut_ptr(), 128) };
+    if len > 0 { from_wide_nul(&buf[..len as usize]) } else { String::new() }
+}
+
+fn hwnd_window_text(h: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), 128) };
+    if len > 0 { from_wide_nul(&buf[..len as usize]) } else { String::new() }
+}
+
+fn is_qt6_window_icon_class(cls: &str) -> bool {
+    cls.starts_with("Qt6") && cls.ends_with("QWindowIcon")
+}
+
+fn set_dwm_border_margins(hwnd: HWND, bottom_crop: i32) -> bool {
+    let margins = if bottom_crop > 0 {
+        DWM_MARGINS { left: 1, right: 1, top: 1, bottom: bottom_crop + 1 }
+    } else {
+        DWM_MARGINS { left: 0, right: 0, top: 0, bottom: 0 }
+    };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_MARGINS,
+            &margins as *const DWM_MARGINS as *const c_void,
+            std::mem::size_of::<DWM_MARGINS>() as DWORD,
+        ) >= 0
+    }
+}
+
+fn set_dwm_corner_preference(hwnd: HWND, do_not_round: bool) -> bool {
+    let pref = if do_not_round { DWMWCP_DONOTROUND } else { DWMWCP_DEFAULT };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as DWORD,
+        ) >= 0
+    }
+}
+
+fn set_dwm_border_hidden(hwnd: HWND, hidden: bool) -> bool {
+    let color = if hidden { DWMWA_COLOR_NONE } else { DWMWA_COLOR_DEFAULT };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &color as *const DWORD as *const c_void,
+            std::mem::size_of::<DWORD>() as DWORD,
+        ) >= 0
+    }
+}
+
+fn apply_crop_rgn(hwnd: HWND, w: i32, visible_h: i32, corner_d: i32, redraw: BOOL) -> bool {
+    if hwnd.is_null() || w <= 0 || visible_h <= 0 || unsafe { IsWindow(hwnd) == 0 } {
+        return false;
+    }
+    unsafe {
+        // GDI CreateRoundRectRgn produces (w-1)x(h-1) unless +1 is passed; CreateRectRgn is exact.
+        let rgn = if corner_d > 0 {
+            CreateRoundRectRgn(0, 0, w + 1, visible_h + 1, corner_d, corner_d)
+        } else {
+            CreateRectRgn(0, 0, w, visible_h)
+        };
+        if rgn.is_null() {
+            return false;
+        }
+        if SetWindowRgn(hwnd, rgn, redraw) == 0 {
+            DeleteObject(rgn);
+            return false;
+        }
+        true
+    }
+}
+
+fn refresh_window_frame_crop(hwnd: HWND) {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+extern "system" fn collect_child_hwnds_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let list = unsafe { &mut *(lparam as *mut Vec<HWND>) };
+    list.push(hwnd);
+    1
+}
+
+fn enum_child_hwnds(parent: HWND) -> Vec<HWND> {
+    let mut out = Vec::new();
+    unsafe {
+        EnumChildWindows(parent, collect_child_hwnds_cb, &mut out as *mut Vec<HWND> as LPARAM);
+    }
+    out
+}
+
+struct OwnedQtEnumCtx {
+    pid: DWORD,
+    owner: HWND,
+    out: Vec<HWND>,
+}
+
+fn recover_collapsed_ad_rect(ad_win: HWND, rect: &mut RECT) -> bool {
+    if rect.left != rect.right || rect.top != rect.bottom {
+        return false;
+    }
+    let mut rgn_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if unsafe { GetWindowRgnBox(ad_win, &mut rgn_rc) } <= 1 {
+        return false;
+    }
+    rect.left += rgn_rc.left;
+    rect.top += rgn_rc.top;
+    rect.right += rgn_rc.right;
+    rect.bottom += rgn_rc.bottom;
+    true
+}
+
+extern "system" fn collect_owned_qt_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    unsafe {
+        let ctx = &mut *(lparam as *mut OwnedQtEnumCtx);
+        let mut wpid: DWORD = 0;
+        GetWindowThreadProcessId(hwnd, &mut wpid);
+        if wpid == ctx.pid && GetParent(hwnd) == ctx.owner {
+            let cls = hwnd_class_name(hwnd);
+            if is_qt6_window_icon_class(&cls) {
+                if IsWindowVisible(hwnd) != 0 {
+                    ctx.out.push(hwnd);
+                } else if hwnd_window_text(hwnd) == "KakaoTalkUI" {
+                    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    if GetWindowRect(hwnd, &mut rc) != 0 && recover_collapsed_ad_rect(hwnd, &mut rc) {
+                        ctx.out.push(hwnd);
+                    }
+                }
+            }
+        }
+        1
+    }
+}
+
+fn belongs_to_main_window(main_hwnd: HWND, handle: HWND) -> bool {
+    let mut cur = unsafe { GetParent(handle) };
+    let mut depth = 0u8;
+    while !cur.is_null() && depth < 16 {
+        if cur == main_hwnd {
+            return true;
+        }
+        cur = unsafe { GetParent(cur) };
+        depth += 1;
+    }
+    false
+}
+
+fn is_ad_webview_title(ttl: &str) -> bool {
+    ttl == "MOMENT 광고" || ttl == "AdFit NAS Advertisement"
+}
+
+fn has_ad_renderer_surface(hwnd: HWND) -> bool {
+    for ch in enum_child_hwnds(hwnd) {
+        if hwnd_window_text(ch) == "Chrome Legacy Window" || hwnd_class_name(ch) == "Intermediate D3D Window" {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_qt6_ad_container(main_hwnd: HWND, kakao_pid: DWORD) -> Option<HWND> {
+    let mut candidates = enum_child_hwnds(main_hwnd);
+    let mut ctx = OwnedQtEnumCtx {
+        pid: kakao_pid,
+        owner: main_hwnd,
+        out: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(collect_owned_qt_cb, &mut ctx as *mut OwnedQtEnumCtx as LPARAM);
+    }
+    for owned in ctx.out {
+        candidates.push(owned);
+        candidates.extend(enum_child_hwnds(owned));
+    }
+
+    for h in candidates {
+        if hwnd_class_name(h) != "Chrome_WidgetWin_1" || !is_ad_webview_title(&hwnd_window_text(h)) {
+            continue;
+        }
+        if !has_ad_renderer_surface(h) {
+            continue;
+        }
+        let chrome_host = unsafe { GetParent(h) };
+        if chrome_host.is_null() || hwnd_class_name(chrome_host) != "Chrome_WidgetWin_0" {
+            continue;
+        }
+        let mut ad_win = unsafe { GetParent(chrome_host) };
+        if ad_win.is_null()
+            || !is_qt6_window_icon_class(&hwnd_class_name(ad_win))
+            || hwnd_window_text(ad_win) != "KakaoTalkUI"
+        {
+            continue;
+        }
+        // Walk up any nested "KakaoTalkUI" Qt wrapper popup owned by main_hwnd
+        let mut depth = 0u8;
+        while depth < 8 {
+            let parent = unsafe { GetParent(ad_win) };
+            if parent.is_null() || parent == main_hwnd {
+                break;
+            }
+            if !is_qt6_window_icon_class(&hwnd_class_name(parent)) || hwnd_window_text(parent) != "KakaoTalkUI" {
+                break;
+            }
+            ad_win = parent;
+            depth += 1;
+        }
+        if belongs_to_main_window(main_hwnd, ad_win) {
+            return Some(ad_win);
+        }
+    }
+    None
+}
+
+fn measure_ad_container(main_rc: &RECT, client_bottom_screen: i32, ad_rc: &RECT) -> Option<(i32, i32)> {
+    let main_w = main_rc.right - main_rc.left;
+    let main_h = main_rc.bottom - main_rc.top;
+    let ad_w = ad_rc.right - ad_rc.left;
+    let ad_h = ad_rc.bottom - ad_rc.top;
+    let bottom_inset = main_rc.bottom - ad_rc.bottom;
+    let horiz_overlap = main_rc.right.min(ad_rc.right) - main_rc.left.max(ad_rc.left);
+    if main_w < 1 || main_h < 1 || ad_w < 1 || ad_h < 1 {
+        return None;
+    }
+    if ad_h >= main_h / 2 || bottom_inset < 0 || bottom_inset >= main_h / 3 {
+        return None;
+    }
+    if horiz_overlap < main_w / 2 {
+        return None;
+    }
+    let in_client_pad = (client_bottom_screen - ad_rc.bottom).max(0).min(ad_h / 2);
+    Some((ad_h, in_client_pad))
+}
+
+fn collapse_ad_window(ad_win: HWND) {
+    if ad_win.is_null() || unsafe { IsWindow(ad_win) == 0 } {
+        return;
+    }
+    unsafe {
+        ShowWindow(ad_win, SW_HIDE);
+        if IsWindow(ad_win) != 0 {
+            SetWindowPos(
+                ad_win,
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+fn clear_main_crop_ui(st: &mut CoverUiState, shared: &CoverShared, restore_ad: bool) {
+    let owner = st.owner_hwnd;
+    let prev_border_mode = st.crop_border_mode;
+    let was_active = st.crop_active || st.crop_style_changed || prev_border_mode != 0;
+    let ad_hwnd = st.crop_ad_hwnd;
+
+    st.crop_active = false;
+    st.crop_border_mode = 0;
+    st.crop_applied_w = 0;
+    st.crop_applied_h = 0;
+    st.crop_applied_crop_h = 0;
+    st.crop_applied_dpi = 0;
+    st.crop_applied_zoomed = false;
+    shared.crop_active.store(false, Ordering::Release);
+    shared.crop_w.store(0, Ordering::Release);
+    shared.crop_visible_h.store(0, Ordering::Release);
+    shared.crop_corner_d.store(0, Ordering::Release);
+    shared.crop_border_mode.store(0, Ordering::Release);
+
+    if restore_ad {
+        st.crop_ad_hwnd = ptr::null_mut();
+        st.crop_measured_ad_h = 0;
+        st.crop_measured_in_client_pad = 0;
+        st.crop_measured_dpi = 0;
+        shared.crop_ad_collapsed.store(false, Ordering::Release);
+    }
+
+    if !owner.is_null() && unsafe { IsWindow(owner) != 0 } {
+        if st.crop_style_changed {
+            unsafe {
+                let cur = GetWindowLongW(owner, GWL_STYLE) as DWORD;
+                let base = if st.crop_orig_style != 0 {
+                    st.crop_orig_style | DWM_FRAME_WINDOW_STYLES
+                } else {
+                    (cur & !WINDOW_STATE_STYLES) | DWM_FRAME_WINDOW_STYLES
+                };
+                let restored = base | (cur & WINDOW_STATE_STYLES);
+                SetWindowLongW(owner, GWL_STYLE, restored as LONG);
+            }
+            st.crop_style_changed = false;
+        }
+        if was_active {
+            if !shared.main_curtain_active.load(Ordering::Acquire) {
+                unsafe { SetWindowRgn(owner, ptr::null_mut(), 1); }
+            }
+            if prev_border_mode == 1 {
+                set_dwm_border_margins(owner, 0);
+            }
+            set_dwm_border_hidden(owner, false);
+            set_dwm_corner_preference(owner, false);
+            refresh_window_frame_crop(owner);
+            unsafe {
+                RedrawWindow(
+                    owner,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME,
+                );
+            }
+        }
+    } else {
+        st.crop_style_changed = false;
+    }
+
+    if restore_ad && !ad_hwnd.is_null() && unsafe { IsWindow(ad_hwnd) != 0 } {
+        unsafe { ShowWindow(ad_hwnd, SW_SHOWNA); }
+    }
+
+    COVER_UI.with(|c| c.set(*st));
+}
+
+fn sync_main_crop_ui(st: &mut CoverUiState, owner: HWND, shared: &CoverShared, force_geometry: bool) {
+    if owner.is_null() || unsafe { IsWindow(owner) == 0 } {
+        return;
+    }
+    // Never fight restore_windows_atomic while it holds the 0x0 curtain on main_h!
+    if shared.main_curtain_active.load(Ordering::Acquire) {
+        return;
+    }
+
+    let mut main_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if unsafe { GetWindowRect(owner, &mut main_rc) == 0 } {
+        return;
+    }
+    let mut main_w = main_rc.right - main_rc.left;
+    let mut main_h = main_rc.bottom - main_rc.top;
+    if main_w < 1 || main_h < 1 {
+        return;
+    }
+
+    let dpi = {
+        let d = unsafe { GetDpiForWindow(owner) };
+        if d > 0 { d } else { 96 }
+    };
+    let scale = dpi as f64 / 96.0;
+    let zoomed = unsafe { IsZoomed(owner) != 0 };
+
+    // Safeguard: never crop tiny/login/dialog windows
+    let w_dip = main_w as f64 / scale;
+    let h_dip = main_h as f64 / scale;
+    if w_dip < 340.0 || h_dip < 480.0 {
+        clear_main_crop_ui(st, shared, false);
+        return;
+    }
+
+    // Compute live non-client bottom inset (auto-drops from ~12px to 0px once style is stripped!)
+    let calc_client_bottom = |mrc: &RECT| -> (i32, i32) {
+        let mut crc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if unsafe { GetClientRect(owner, &mut crc) != 0 } && crc.bottom > 0 {
+            let mut pt = POINT { x: 0, y: crc.bottom };
+            if unsafe { ClientToScreen(owner, &mut pt) != 0 } {
+                let nc_bot = (mrc.bottom - pt.y).max(0).min(48);
+                return (pt.y, nc_bot);
+            }
+        }
+        (mrc.bottom, 0)
+    };
+    let (client_bottom_screen, mut nonclient_bottom) = calc_client_bottom(&main_rc);
+
+    // Detect & collapse WebView2 ad container (skipped when block_webview2=true -> 0 overhead!)
+    if !shared.block_webview2 {
+        let cached_valid = !st.crop_ad_hwnd.is_null()
+            && unsafe { IsWindow(st.crop_ad_hwnd) != 0 }
+            && belongs_to_main_window(owner, st.crop_ad_hwnd);
+
+        let now_ms = unsafe { GetTickCount64() };
+        let ad_opt = if cached_valid {
+            Some(st.crop_ad_hwnd)
+        } else if force_geometry
+            || (!shared.crop_ad_collapsed.load(Ordering::Acquire)
+                && now_ms.saturating_sub(st.crop_last_ad_scan_ms) >= 500)
+        {
+            st.crop_last_ad_scan_ms = now_ms;
+            find_qt6_ad_container(owner, shared.kakao_pid)
+        } else {
+            None
+        };
+
+        if let Some(ad_win) = ad_opt {
+            st.crop_ad_hwnd = ad_win;
+            let mut ad_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let mut measured_now = false;
+            if unsafe { GetWindowRect(ad_win, &mut ad_rc) != 0 } {
+                if st.crop_measured_ad_h == 0 {
+                    let _ = recover_collapsed_ad_rect(ad_win, &mut ad_rc);
+                }
+                if let Some((ad_h, in_client_pad)) = measure_ad_container(&main_rc, client_bottom_screen, &ad_rc) {
+                    st.crop_measured_ad_h = ad_h;
+                    st.crop_measured_in_client_pad = in_client_pad;
+                    st.crop_measured_dpi = dpi;
+                    measured_now = true;
+                }
+            }
+            if measured_now || unsafe { IsWindowVisible(ad_win) != 0 } {
+                collapse_ad_window(ad_win);
+            }
+            shared.crop_ad_collapsed.store(true, Ordering::Release);
+        }
+    }
+
+    let calc_crop_height = |st_ref: &CoverUiState, nc_bot: i32| -> i32 {
+        let sep_h = (scale * 1.5).round().max(1.0) as i32;
+        if st_ref.crop_measured_ad_h > 0 && st_ref.crop_measured_dpi > 0 {
+            let ad_h = scale_dpi_i32(st_ref.crop_measured_ad_h, st_ref.crop_measured_dpi, dpi);
+            let pad = scale_dpi_i32(st_ref.crop_measured_in_client_pad, st_ref.crop_measured_dpi, dpi);
+            ad_h + pad + nc_bot + sep_h
+        } else {
+            let banner_px = (shared.banner_dip as f64 * scale).round() as i32;
+            banner_px + nc_bot + sep_h
+        }
+    };
+
+    let mut crop_height = calc_crop_height(st, nonclient_bottom);
+    if crop_height < 1 || crop_height * 100 > main_h * 35 {
+        return;
+    }
+
+    // FAST PATH during pure drag/move (same size, crop, DPI, zoomed state -> 0 mutating Win32 calls!)
+    let geometry_changed = !st.crop_active
+        || force_geometry
+        || st.crop_applied_w != main_w
+        || st.crop_applied_h != main_h
+        || st.crop_applied_crop_h != crop_height
+        || st.crop_applied_dpi != dpi
+        || st.crop_applied_zoomed != zoomed;
+
+    if !geometry_changed {
+        COVER_UI.with(|c| c.set(*st));
+        return;
+    }
+
+    let mut frame_changed = false;
+    if st.crop_border_mode == 0 || (st.crop_border_mode == 1 && geometry_changed) {
+        if set_dwm_border_margins(owner, crop_height) {
+            st.crop_border_mode = 1;
+        } else {
+            // Note: DWMWA_BORDER_COLOR=NONE (PR #118) leaves DWM's full-height bottom drop shadow
+            // and a 2px white non-client top bar under SetWindowRgn on Windows 11. Stripping
+            // DWM_FRAME_WINDOW_STYLES + DWMWCP_DONOTROUND eliminates both cleanly.
+            set_dwm_border_hidden(owner, false);
+            st.crop_border_mode = 3;
+        }
+    }
+
+    if st.crop_border_mode != 3 {
+        // Ensure WS_CAPTION | WS_THICKFRAME are intact (even if previously stripped by an earlier run)
+        let cur = unsafe { GetWindowLongW(owner, GWL_STYLE) as DWORD };
+        if st.crop_style_changed || (cur & DWM_FRAME_WINDOW_STYLES) != DWM_FRAME_WINDOW_STYLES {
+            let base = if st.crop_orig_style != 0 {
+                st.crop_orig_style | DWM_FRAME_WINDOW_STYLES
+            } else {
+                (cur & !WINDOW_STATE_STYLES) | DWM_FRAME_WINDOW_STYLES
+            };
+            let restored = base | (cur & WINDOW_STATE_STYLES);
+            unsafe { SetWindowLongW(owner, GWL_STYLE, restored as LONG); }
+            set_dwm_corner_preference(owner, false);
+            st.crop_style_changed = false;
+            frame_changed = true;
+        }
+    } else {
+        let cur_style = unsafe { GetWindowLongW(owner, GWL_STYLE) as DWORD };
+        if !st.crop_style_changed {
+            // Always record DWM_FRAME_WINDOW_STYLES in original style so recovery works even after crash!
+            st.crop_orig_style = (cur_style & !WINDOW_STATE_STYLES) | DWM_FRAME_WINDOW_STYLES;
+        }
+        let mut target_style = (st.crop_orig_style | (cur_style & WINDOW_STATE_STYLES)) & !DWM_FRAME_WINDOW_STYLES;
+        if zoomed {
+            target_style |= st.crop_orig_style & DWM_FRAME_WINDOW_STYLES;
+        }
+        if cur_style != target_style {
+            unsafe { SetWindowLongW(owner, GWL_STYLE, target_style as LONG); }
+            frame_changed = true;
+        }
+        let actual_style = unsafe { GetWindowLongW(owner, GWL_STYLE) as DWORD };
+        let stripped_now = (actual_style & DWM_FRAME_WINDOW_STYLES) != (st.crop_orig_style & DWM_FRAME_WINDOW_STYLES);
+        if st.crop_style_changed != stripped_now {
+            set_dwm_corner_preference(owner, stripped_now);
+            st.crop_style_changed = stripped_now;
+            frame_changed = true;
+        }
+    }
+
+    if frame_changed || (st.crop_border_mode == 1 && geometry_changed) {
+        refresh_window_frame_crop(owner);
+        // Re-read rect & non-client bottom immediately after SWP_FRAMECHANGED so crop_height is exact!
+        if unsafe { GetWindowRect(owner, &mut main_rc) != 0 } {
+            main_w = main_rc.right - main_rc.left;
+            main_h = main_rc.bottom - main_rc.top;
+            let (_, nc_after) = calc_client_bottom(&main_rc);
+            nonclient_bottom = nc_after;
+            crop_height = calc_crop_height(st, nonclient_bottom);
+        }
+    }
+
+    let visible_h = main_h - crop_height;
+    if main_w < 1 || visible_h < 1 {
+        return;
+    }
+    let corner_d = if zoomed { 0 } else { scale_dpi_i32(16, 144, dpi) };
+
+    if !shared.main_curtain_active.load(Ordering::Acquire) {
+        if !apply_crop_rgn(owner, main_w, visible_h, corner_d, 1) {
+            return;
+        }
+        unsafe {
+            RedrawWindow(
+                owner,
+                ptr::null(),
+                ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME,
+            );
+        }
+    }
+
+    st.crop_active = true;
+    st.crop_applied_w = main_w;
+    st.crop_applied_h = main_h;
+    st.crop_applied_crop_h = crop_height;
+    st.crop_applied_dpi = dpi;
+    st.crop_applied_zoomed = zoomed;
+
+    shared.crop_w.store(main_w, Ordering::Release);
+    shared.crop_visible_h.store(visible_h, Ordering::Release);
+    shared.crop_corner_d.store(corner_d, Ordering::Release);
+    shared.crop_border_mode.store(st.crop_border_mode as i32, Ordering::Release);
+    shared.crop_active.store(true, Ordering::Release);
+    shared.cover_ready.store(true, Ordering::Release);
+    COVER_UI.with(|c| c.set(*st));
+
+    // One-shot 120ms follow-up check after style change in case Qt6 reflows asynchronously
+    if frame_changed && !st.ctrl_hwnd.is_null() {
+        unsafe { SetTimer(st.ctrl_hwnd, TIMER_ID_CROP_REFRESH, 120, ptr::null()); }
+    }
+}
+
 fn detach_and_destroy_cover(st: &mut CoverUiState) {
     let cover = st.cover_hwnd;
     let was_child = st.is_child;
@@ -2203,10 +2854,21 @@ fn sync_cover_ui(force_geometry: bool) {
 
     let desired_owner = shared.owner_hwnd.load(Ordering::Acquire) as HWND;
     let cover_enabled = shared.enabled.load(Ordering::Acquire);
-    if !cover_enabled {
+    let is_crop_mode = shared.crop_mode.load(Ordering::Acquire);
+
+    if st.owner_hwnd != desired_owner && (st.crop_active || st.crop_style_changed) {
+        clear_main_crop_ui(&mut st, shared, true);
+    }
+
+    if !cover_enabled || is_crop_mode {
         if !st.cover_hwnd.is_null() {
             detach_and_destroy_cover(&mut st);
-            shared.cover_ready.store(false, Ordering::Release);
+            if !cover_enabled {
+                shared.cover_ready.store(false, Ordering::Release);
+            }
+        }
+        if !cover_enabled && (st.crop_active || st.crop_style_changed) {
+            clear_main_crop_ui(&mut st, shared, true);
         }
         if st.owner_hwnd != desired_owner {
             st.owner_hwnd = desired_owner;
@@ -2217,6 +2879,9 @@ fn sync_cover_ui(force_geometry: bool) {
             COVER_UI.with(|c| c.set(st));
         }
     } else {
+        if st.crop_active || st.crop_style_changed {
+            clear_main_crop_ui(&mut st, shared, false);
+        }
         ensure_cover_window_ui(&mut st, desired_owner, shared);
     }
 
@@ -2231,7 +2896,19 @@ fn sync_cover_ui(force_geometry: bool) {
             st.main_was_hidden = true;
             COVER_UI.with(|c| c.set(st));
         }
-        if !cover.is_null() && unsafe { IsWindow(cover) } != 0 {
+
+        if cover_enabled && is_crop_mode {
+            let logged = shared.logged_in.load(Ordering::Acquire);
+            let has_sb = shared.has_sidebar.load(Ordering::Acquire);
+            if !logged || !has_sb {
+                if st.crop_active || st.crop_style_changed {
+                    clear_main_crop_ui(&mut st, shared, false);
+                }
+            } else if owner_shown {
+                sync_main_crop_ui(&mut st, owner, shared, force_geometry);
+            }
+            // When !owner_shown (hidden to tray / minimized): keep crop style & region intact for 0-churn restore!
+        } else if !cover.is_null() && unsafe { IsWindow(cover) } != 0 {
             let should_show = cover_enabled
                 && owner_shown
                 && shared.logged_in.load(Ordering::Acquire)
@@ -2529,6 +3206,13 @@ extern "system" fn ctrl_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: 
             sync_cover_ui(wparam != 0);
             0
         }
+        WM_TIMER => {
+            if wparam == TIMER_ID_CROP_REFRESH {
+                unsafe { KillTimer(hwnd, TIMER_ID_CROP_REFRESH); }
+                sync_cover_ui(false);
+            }
+            0
+        }
         WM_APP_QUIT => {
             unsafe { PostQuitMessage(0); }
             0
@@ -2637,6 +3321,21 @@ extern "system" fn cover_win_event_cb(
         if let Some(shared) = cover_shared_ref() {
             if shared.disable_window_animations.load(Ordering::Acquire) {
                 apply_dwm_no_anim_if_qwindow(hwnd, true);
+            }
+            // In Crop mode with WebView2 enabled, arm a short 120ms debounce when a new Qt/ad
+            // subwindow appears so newly spawned MOMENT/AdFit containers are collapsed immediately!
+            if shared.enabled.load(Ordering::Acquire)
+                && shared.crop_mode.load(Ordering::Acquire)
+                && !shared.block_webview2
+                && !hwnd.is_null()
+            {
+                let st_cur = COVER_UI.with(|c| c.get());
+                if hwnd != st_cur.owner_hwnd && !st_cur.ctrl_hwnd.is_null() {
+                    let cls = hwnd_class_name(hwnd);
+                    if cls.contains("QWindowIcon") || cls.starts_with("Chrome_WidgetWin") {
+                        unsafe { SetTimer(st_cur.ctrl_hwnd, TIMER_ID_CROP_REFRESH, 120, ptr::null()); }
+                    }
+                }
             }
             if shared.suppress_initial_show.load(Ordering::Acquire)
                 && shared.logged_in.load(Ordering::Acquire)
@@ -2874,7 +3573,16 @@ impl CoverThreadHandle {
             sidebar_dip: cfg.sidebar_width_dip,
             exclude_from_capture: cfg.exclude_from_capture,
             prefer_child: !cfg.cover_mode.eq_ignore_ascii_case("popup"),
+            block_webview2: cfg.block_webview2,
             enabled: AtomicBool::new(cfg.cover_bottom_banner),
+            crop_mode: AtomicBool::new(cfg.cover_mode.eq_ignore_ascii_case("crop")),
+            main_curtain_active: AtomicBool::new(false),
+            crop_active: AtomicBool::new(false),
+            crop_w: AtomicI32::new(0),
+            crop_visible_h: AtomicI32::new(0),
+            crop_corner_d: AtomicI32::new(0),
+            crop_border_mode: AtomicI32::new(0),
+            crop_ad_collapsed: AtomicBool::new(false),
             suppress_initial_show: AtomicBool::new(suppress_initial_show),
             solo_chat_on_notify: AtomicBool::new(cfg.solo_chat_on_notify),
             minimize_to_tray: AtomicBool::new(cfg.minimize_to_tray),
@@ -2997,9 +3705,13 @@ impl CoverThreadHandle {
                 unsafe { UnhookWinEvent(hk); }
             }
             let mut st_end = COVER_UI.with(|c| c.get());
+            clear_main_crop_ui(&mut st_end, &s_clone, true);
             detach_and_destroy_cover(&mut st_end);
             if !ctrl_hwnd.is_null() {
-                unsafe { DestroyWindow(ctrl_hwnd); }
+                unsafe {
+                    KillTimer(ctrl_hwnd, TIMER_ID_CROP_REFRESH);
+                    DestroyWindow(ctrl_hwnd);
+                }
             }
             s_clone.ctrl_hwnd.store(0, Ordering::Release);
             COVER_SHARED_PTR.with(|c| c.set(ptr::null()));
@@ -3056,7 +3768,6 @@ const TRAY_ACTION_HOTKEY: u32 = 5;
 
 const IDM_TOGGLE: u32 = 1001;
 const IDM_TOGGLE_CHATS: u32 = 1002;
-const IDM_TOGGLE_COVER: u32 = 1003;
 const IDM_RELOAD_ICON: u32 = 1004;
 const IDM_OPEN_DIR: u32 = 1005;
 const IDM_RESTART: u32 = 1006;
@@ -3068,6 +3779,9 @@ const IDM_TOGGLE_HIDE_ORIG_TRAY: u32 = 1011;
 const IDM_TOGGLE_HOTKEY: u32 = 1012;
 const IDM_TOGGLE_SILENT_SEND: u32 = 1013;
 const IDM_TOGGLE_NO_ANIM: u32 = 1014;
+const IDM_AD_MODE_CROP: u32 = 1015;
+const IDM_AD_MODE_COVER: u32 = 1016;
+const IDM_AD_MODE_OFF: u32 = 1017;
 const IDM_HOTKEY_CUSTOM: u32 = 1020;
 const IDM_HOTKEY_DISABLE: u32 = 1021;
 const IDM_HOTKEY_PRESET_BASE: u32 = 1100;
@@ -3854,6 +4568,7 @@ impl TrayIcon {
         suppress_flash: bool,
         hide_orig_tray: bool,
         cover_enabled: bool,
+        crop_mode: bool,
         silent_send_default: bool,
         disable_window_animations: bool,
     ) -> u32 {
@@ -3883,7 +4598,6 @@ impl TrayIcon {
                 "단축키 사용 ({})",
                 if self.hotkey_spec.is_empty() { "없음" } else { &self.hotkey_spec }
             ));
-            let w_cover = to_wide("하단 광고 가리기");
             let w_silent_send = to_wide("기본 조용히 보내기");
             let w_no_anim = to_wide("창 애니메이션 끄기");
             let w_reload = to_wide("트레이 아이콘 새로고침");
@@ -3967,12 +4681,40 @@ impl TrayIcon {
                 });
                 AppendMenuW(hmenu, MF_POPUP, hsub as usize, w_sub_lbl.as_ptr());
             }
-            AppendMenuW(
-                hmenu,
-                MF_STRING | if cover_enabled { MF_CHECKED } else { MF_UNCHECKED },
-                IDM_TOGGLE_COVER as usize,
-                w_cover.as_ptr(),
-            );
+            let hsub_ad = CreatePopupMenu();
+            if !hsub_ad.is_null() {
+                let w_ad_crop = to_wide("잘라내기 (창 하단 컷팅)");
+                let w_ad_cover = to_wide("덮기 (그림자·스냅 유지)");
+                let w_ad_off = to_wide("사용 안 함");
+                AppendMenuW(
+                    hsub_ad,
+                    MF_STRING | if cover_enabled && crop_mode { MF_CHECKED } else { MF_UNCHECKED },
+                    IDM_AD_MODE_CROP as usize,
+                    w_ad_crop.as_ptr(),
+                );
+                AppendMenuW(
+                    hsub_ad,
+                    MF_STRING | if cover_enabled && !crop_mode { MF_CHECKED } else { MF_UNCHECKED },
+                    IDM_AD_MODE_COVER as usize,
+                    w_ad_cover.as_ptr(),
+                );
+                AppendMenuW(hsub_ad, MF_SEPARATOR, 0, ptr::null());
+                AppendMenuW(
+                    hsub_ad,
+                    MF_STRING | if !cover_enabled { MF_CHECKED } else { MF_UNCHECKED },
+                    IDM_AD_MODE_OFF as usize,
+                    w_ad_off.as_ptr(),
+                );
+                let ad_lbl = if !cover_enabled {
+                    "하단 광고 제거 (꺼짐)"
+                } else if crop_mode {
+                    "하단 광고 제거 (잘라내기)"
+                } else {
+                    "하단 광고 제거 (덮기)"
+                };
+                let w_ad_lbl = to_wide(ad_lbl);
+                AppendMenuW(hmenu, MF_POPUP, hsub_ad as usize, w_ad_lbl.as_ptr());
+            }
             AppendMenuW(
                 hmenu,
                 MF_STRING | if silent_send_default { MF_CHECKED } else { MF_UNCHECKED },
@@ -4325,11 +5067,40 @@ fn hide_chat_window_qt_safe(ch: HWND) {
     taskbar_set_tab(ch, false);
 }
 
+struct MainCurtainGuard<'a>(Option<&'a AtomicBool>);
+
+impl<'a> Drop for MainCurtainGuard<'a> {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0 {
+            flag.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn lift_main_curtain(h: HWND, cover_thread: &Option<CoverThreadHandle>) {
+    if h.is_null() || unsafe { IsWindow(h) == 0 } {
+        return;
+    }
+    if let Some(ref ct) = cover_thread {
+        if ct.shared.crop_active.load(Ordering::Acquire) {
+            let cw = ct.shared.crop_w.load(Ordering::Acquire);
+            let ch = ct.shared.crop_visible_h.load(Ordering::Acquire);
+            let cd = ct.shared.crop_corner_d.load(Ordering::Acquire);
+            if cw > 0 && ch > 0 && apply_crop_rgn(h, cw, ch, cd, 1) {
+                return;
+            }
+        }
+    }
+    lift_curtain(h);
+}
+
 // Atomic 0-pixel curtain multi-window restore:
 // Eliminates staggered ("staircase") multi-window appearance and Z-order flash by keeping all
 // waking windows behind a 0x0 SetWindowRgn curtain while queuing parallel ShowWindowAsync calls,
 // waiting until Qt6 un-minimizes/shows all of them, locking exact foreground + Z-order behind the
 // curtain, and finally lifting all curtains in one tight burst (~1-4ms, same DWM VSync frame!).
+// When main-window crop mode is active, lifts main_h's curtain directly into its exact cropped
+// rounded-rect region on frame #0 (0 ad flash, zero conflict with sync_main_crop_ui!).
 //
 // `ordered`: front-to-back slice of (hwnd, is_main).
 // `anchor_behind`: if null, ordered[0] becomes foreground top; if non-null, all windows in
@@ -4341,12 +5112,29 @@ fn restore_windows_atomic(
     ordered: &[(HWND, bool)],
     anchor_behind: HWND,
     qt_needs_sync: bool,
+    cover_thread: &Option<CoverThreadHandle>,
 ) {
     if ordered.is_empty() {
         return;
     }
 
-    let mut curtained: Vec<HWND> = Vec::with_capacity(ordered.len());
+    let has_hidden_main = ordered.iter().any(|&(h, is_main)| {
+        is_main
+            && !h.is_null()
+            && unsafe { IsWindow(h) != 0 && (IsWindowVisible(h) == 0 || IsIconic(h) != 0) }
+    });
+    let main_curtain_guard = if has_hidden_main {
+        if let Some(ref ct) = cover_thread {
+            ct.shared.main_curtain_active.store(true, Ordering::Release);
+            MainCurtainGuard(Some(&ct.shared.main_curtain_active))
+        } else {
+            MainCurtainGuard(None)
+        }
+    } else {
+        MainCurtainGuard(None)
+    };
+
+    let mut curtained: Vec<(HWND, bool)> = Vec::with_capacity(ordered.len());
     let mut stripped_ex: Vec<HWND> = Vec::with_capacity(ordered.len());
     let mut restored_chats: Vec<HWND> = Vec::with_capacity(ordered.len());
 
@@ -4364,7 +5152,7 @@ fn restore_windows_atomic(
         }
         if !vis || iconic || cloaked {
             apply_empty_curtain(h);
-            curtained.push(h);
+            curtained.push((h, is_main));
         }
         if cloaked && strip_stashed_exstyle_only(h) {
             stripped_ex.push(h);
@@ -4478,9 +5266,14 @@ fn restore_windows_atomic(
 
     // Phase 4: Unconditionally lift ALL curtains together in one tight front-to-back burst!
     // (Zero early returns above ensure no window can ever remain stuck behind a 0x0 region.)
-    for &h in &curtained {
-        lift_curtain(h);
+    for &(h, is_main) in &curtained {
+        if is_main {
+            lift_main_curtain(h, cover_thread);
+        } else {
+            lift_curtain(h);
+        }
     }
+    drop(main_curtain_guard);
 
     // Phase 5: Re-add taskbar tabs in a single batched COM call AFTER visual reveal!
     taskbar_set_tabs(&restored_chats, true);
@@ -4734,6 +5527,7 @@ fn toggle_kakao_windows(
             &ordered,
             ptr::null_mut(),
             qt_needs_sync,
+            cover_thread,
         );
 
         if let Some(ref ct) = cover_thread {
@@ -4866,6 +5660,7 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
     let mut hide_orig_tray = cfg.hide_original_tray && cfg.tray_icon_enabled;
     let mut hidden_orig_tray_hwnd: HWND = ptr::null_mut();
     let mut cover_enabled = cfg.cover_bottom_banner;
+    let mut crop_mode = cfg.cover_mode.eq_ignore_ascii_case("crop");
     let mut silent_send_default = cfg.silent_send_default;
     let mut disable_window_animations = cfg.disable_window_animations;
     let mut silent_send: Option<silent_send::SilentSendHandle> = None;
@@ -5049,7 +5844,7 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                             .map(|h| unsafe { IsWindowVisible(h) != 0 && IsIconic(h) == 0 })
                             .unwrap_or(false);
                         let any_shown = main_shown || (toggle_chats && !scan.visible_chats().is_empty());
-                        ti.show_context_menu(any_shown, toggle_chats, solo_chat_on_notify, minimize_to_tray, suppress_flash, hide_orig_tray, cover_enabled, silent_send_default, disable_window_animations)
+                        ti.show_context_menu(any_shown, toggle_chats, solo_chat_on_notify, minimize_to_tray, suppress_flash, hide_orig_tray, cover_enabled, crop_mode, silent_send_default, disable_window_animations)
                     } else {
                         0
                     };
@@ -5126,8 +5921,23 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                                 ti.change_hotkey(base_dir, preset);
                             }
                         }
-                        IDM_TOGGLE_COVER => {
-                            cover_enabled = !cover_enabled;
+                        IDM_AD_MODE_CROP | IDM_AD_MODE_COVER | IDM_AD_MODE_OFF => {
+                            let new_enabled = cmd != IDM_AD_MODE_OFF;
+                            let new_crop = cmd == IDM_AD_MODE_CROP;
+                            cover_enabled = new_enabled;
+                            if new_enabled {
+                                crop_mode = new_crop;
+                                let mode_str = if new_crop {
+                                    "crop"
+                                } else if cfg.cover_mode.eq_ignore_ascii_case("popup") {
+                                    "popup"
+                                } else {
+                                    "child"
+                                };
+                                save_config_string_field(base_dir, "cover_mode", mode_str);
+                            }
+                            save_config_bool_field(base_dir, "cover_bottom_banner", cover_enabled);
+
                             if cover_enabled && cover_thread.is_none() {
                                 cover_thread = CoverThreadHandle::spawn(pid, cfg, resolve_effective_dark_mode(), wake_event, false);
                             }
@@ -5139,8 +5949,10 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                                     ct.shared.logged_in.store(is_kakao_logged_in(), Ordering::Release);
                                     ct.shared.dark_mode.store(resolve_effective_dark_mode(), Ordering::Release);
                                     ct.shared.probe_requested.store(true, Ordering::Release);
+                                    ct.shared.cover_ready.store(false, Ordering::Release);
                                     logged_cover_mode = false;
                                 }
+                                ct.shared.crop_mode.store(crop_mode, Ordering::Release);
                                 ct.shared.enabled.store(cover_enabled, Ordering::Release);
                                 ct.notify_sync(true);
                             }
@@ -5283,6 +6095,7 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                             &behind_list,
                             woken,
                             qt_needs_sync,
+                            &cover_thread,
                         );
                         ct.notify_sync(true);
                         log_line(
@@ -5424,20 +6237,48 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                 last_probe = Instant::now();
             }
 
+            if cover_enabled
+                && crop_mode
+                && !cfg.block_webview2
+                && !ct.shared.crop_ad_collapsed.load(Ordering::Acquire)
+                && new_owner != 0
+                && unsafe { IsWindowVisible(new_owner as HWND) != 0 && IsIconic(new_owner as HWND) == 0 }
+            {
+                need_sync = true;
+            }
+
             if need_sync {
                 ct.notify_sync(prev_owner != new_owner);
             }
             if cover_enabled && !logged_cover_mode && ct.shared.cover_ready.load(Ordering::Acquire) {
-                let is_child = ct.shared.actual_child_mode.load(Ordering::Acquire);
-                log_line(
-                    base_dir,
-                    &format!(
-                        "Attached bottom banner cover (mode={}, requested={}, owner=0x{:X})",
-                        if is_child { "WS_CHILD" } else { "WS_POPUP" },
-                        cfg.cover_mode,
-                        new_owner
-                    ),
-                );
+                if crop_mode {
+                    let bmode = match ct.shared.crop_border_mode.load(Ordering::Acquire) {
+                        1 => "dwm_margins",
+                        2 => "border_none",
+                        3 => "style_stripped",
+                        _ => "unknown",
+                    };
+                    log_line(
+                        base_dir,
+                        &format!(
+                            "Activated bottom banner crop (border_mode={}, wv2_blocked={}, owner=0x{:X})",
+                            bmode,
+                            cfg.block_webview2,
+                            new_owner
+                        ),
+                    );
+                } else {
+                    let is_child = ct.shared.actual_child_mode.load(Ordering::Acquire);
+                    log_line(
+                        base_dir,
+                        &format!(
+                            "Attached bottom banner cover (mode={}, requested={}, owner=0x{:X})",
+                            if is_child { "WS_CHILD" } else { "WS_POPUP" },
+                            cfg.cover_mode,
+                            new_owner
+                        ),
+                    );
+                }
                 logged_cover_mode = true;
             }
             let cur_sup = ct.shared.solo_suppressed_count.load(Ordering::Relaxed);

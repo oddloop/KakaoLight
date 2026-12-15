@@ -21,7 +21,7 @@
   "mimalloc_page_reclaim_on_free": true,
   "mimalloc_abandoned_reclaim_on_free": true,
   "cover_bottom_banner": false,
-  "cover_mode": "child",
+  "cover_mode": "crop",
   "banner_height_dip": 100,
   "sidebar_width_dip": 68,
   "exclude_from_capture": false,

@@ -22,6 +22,9 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
 - **작업표시줄 깜박임 차단 (`suppress_taskbar_flash`)**: `SHELLHOOK`으로 카카오톡 창의 주황색 깜박임만 선택적으로 끕니다.
 - **기본 조용히 보내기 (`silent_send_default`, 기본 OFF)**: 켜면 채팅창의 일반 `Enter` 입력과 `전송` 버튼 클릭을 외부 UI Automation으로 가로채어 팝업 깜빡임 없이(0-pixel 투명 클로킹) `전송 옵션 → 조용히 보내기`로 보냅니다. 알림을 포함해 1회 전송하고 싶을 때는 `Shift + 전송 클릭`으로 우회할 수 있습니다. (끄면 훅/UIA가 즉시 해제되어 오버헤드 0)
 - **창 애니메이션 끄기 (`disable_window_animations`, 기본 ON)**: 다른 앱의 Windows 애니메이션 설정은 건드리지 않고, 카카오톡 창에만 DWM 전환 비활성화(`DWMWA_TRANSITIONS_FORCEDISABLED`)를 적용해 토글·알림 복귀 시 작업표시줄 모션 없이 0프레임 즉반 스냅을 유지합니다.
+- **하단 광고 제거 (`cover_bottom_banner` / `cover_mode`)**: 트레이 우클릭 → **`하단 광고 제거`**에서 재시작 없이 실시간 전환·저장할 수 있습니다.
+  - **잘라내기 (`"crop"`, 기본)**: WebView2 광고 컨테이너(자식/소유 Qt 팝업, MOMENT/AdFit, Legacy/Intermediate D3D 렌더러)를 숨기고, `SetWindowRgn` + `DWMWA_BORDER_MARGINS`(미지원/거부 시 프레임 스타일 정리 + `DWMWCP_DONOTROUND`)로 하단 광고 영역·유령 그림자·상단 흰 줄 없이 창 밑단을 깔끔하게 컷팅합니다. `block_webview2: true` 환경과 다중 창 0-pixel 커튼 복원과도 충돌 없이 동작합니다. *(참고: `DWMWA_BORDER_MARGINS` 미지원 빌드에서는 창 그림자·하단 리사이즈·Snap Assist가 제한되며 상단·좌·우 가장자리 리사이즈는 유지됩니다.)*
+  - **덮기 (`"child"` / `"popup"`)**: 테마(다크/라이트)에 맞춘 `WS_CHILD` 커버로 하단 배너만 가려 창 그림자·하단 리사이즈·Snap Assist까지 모두 유지합니다.
 
 ### 외부 경량화 & 메모리 관리
 - **Zero-Modification**: 카카오톡 설치 폴더를 단 1바이트도 건드리지 않고 공식 환경변수와 표준 Win32 API만 사용합니다.
@@ -93,6 +96,8 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
 | `tray_icon_enabled` | `true` | 커스텀 프록시 트레이 아이콘 사용 |
 | `tray_icon_path` | `"tray.ico"` | 트레이 아이콘 경로 (상대 경로는 `KakaoLight.exe` 폴더 기준) |
 | `tray_toggle_chats` | `true` | 토글 시 열려 있던 채팅창도 함께 숨김/복원 (Z-order 유지) |
+| `cover_bottom_banner` | `false` | `true` 시 하단 광고 제거 활성화 (트레이 메뉴에서 실시간 전환·저장 가능) |
+| `cover_mode` | `"crop"` | `"crop"`(창 하단 컷팅 + 광고 WebView2 숨김) / `"child"`(덮기, 그림자·하단 리사이즈·스냅 유지) / `"popup"` |
 | `toggle_hotkey` | ``"Alt+`"`` | 전역 토글 단축키 (트레이 우클릭 `단축키 변경`으로 실시간 변경·저장 가능, `""`이면 비활성화) |
 | `silent_send_default` | `false` | `true` 시 채팅창 일반 `Enter`·`전송` 클릭을 기본 `조용히 보내기`로 리다이렉트 (`Shift+전송 클릭`으로 1회 일반 전송) |
 | `disable_window_animations` | `true` | 카카오톡 창에만 DWM 최소화·복귀·열기 애니메이션을 꺼 즉반 스냅 유지 (타 앱 영향 없음) |
