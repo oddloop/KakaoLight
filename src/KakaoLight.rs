@@ -35,7 +35,7 @@ type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
 
-const VERSION_STR: &str = "2.6.0";
+const VERSION_STR: &str = "2.6.1";
 
 const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
@@ -139,6 +139,7 @@ const WM_SYSCHAR: UINT = 0x0106;
 const WM_SYSCOMMAND: UINT = 0x0112;
 const WM_TIMER: UINT = 0x0113;
 const TIMER_ID_CROP_REFRESH: usize = 1;
+const TIMER_ID_FLASH_FOLLOWUP: usize = 2;
 const RDW_INVALIDATE: UINT = 0x0001;
 const RDW_ALLCHILDREN: UINT = 0x0080;
 const RDW_UPDATENOW: UINT = 0x0100;
@@ -156,6 +157,7 @@ const WM_APP_QUIT: UINT = 0x8002;
 const WM_APP_TRAY: UINT = 0x8003;
 const WM_APP_SHOW_FORCE: UINT = 0x8004;
 const QT_NOTIFYICON_MSG: UINT = 0x8065; // Qt 6 QWindowsSystemTrayIcon MYWM_NOTIFYICON (WM_APP + 101)
+const HSHELL_REDRAW: DWORD = 0x0006;
 const HSHELL_FLASH: DWORD = 0x8006;
 const FLASHW_STOP: DWORD = 0x0000_0000;
 const MOD_ALT: UINT = 0x0001;
@@ -3805,31 +3807,85 @@ static TASKBAR_CREATED_MSG: AtomicUsize = AtomicUsize::new(0);
 static SHELL_HOOK_MSG: AtomicUsize = AtomicUsize::new(0);
 static SHELL_HOOK_KAKAO_PID: AtomicUsize = AtomicUsize::new(0);
 static SUPPRESS_FLASH_ENABLED: AtomicBool = AtomicBool::new(true);
+static LAST_FLASH_STOP_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_FLASH_STOP_HWND: AtomicUsize = AtomicUsize::new(0);
+static PENDING_FLASH_HWND: AtomicUsize = AtomicUsize::new(0);
 static HOTKEY_CAPTURE_OPEN: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static TRAY_PENDING_ACTION: Cell<u32> = Cell::new(TRAY_ACTION_NONE);
 }
 
+fn stop_window_flash(hwnd: HWND) {
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
+        return;
+    }
+    LAST_FLASH_STOP_HWND.store(hwnd as usize, Ordering::Release);
+    LAST_FLASH_STOP_MS.store(unsafe { GetTickCount64() }, Ordering::Release);
+    let fwi = FLASHWINFO {
+        cb_size: std::mem::size_of::<FLASHWINFO>() as UINT,
+        hwnd,
+        dw_flags: FLASHW_STOP,
+        u_count: 0,
+        dw_timeout: 0,
+    };
+    unsafe { FlashWindowEx(&fwi); }
+}
+
+fn stop_flash_all_kakao_windows(pid: DWORD) {
+    let scan = scan_kakao_windows(pid);
+    let fg = unsafe { GetForegroundWindow() };
+    for &h in &scan.all_hwnds {
+        if h == fg || unsafe { IsWindow(h) == 0 } {
+            continue;
+        }
+        let cls = hwnd_class_name(h);
+        if cls.contains("QWindowIcon") {
+            stop_window_flash(h);
+        }
+    }
+}
+
 extern "system" fn tray_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let sh_msg = SHELL_HOOK_MSG.load(Ordering::Relaxed) as UINT;
-    if sh_msg != 0 && msg == sh_msg && (wparam as DWORD) == HSHELL_FLASH {
-        if SUPPRESS_FLASH_ENABLED.load(Ordering::Acquire) {
+    if sh_msg != 0 && msg == sh_msg {
+        let code = wparam as DWORD;
+        if (code == HSHELL_FLASH || code == HSHELL_REDRAW) && SUPPRESS_FLASH_ENABLED.load(Ordering::Acquire) {
             let target_pid = SHELL_HOOK_KAKAO_PID.load(Ordering::Acquire) as DWORD;
             let fl_hwnd = lparam as HWND;
             if target_pid != 0 && !fl_hwnd.is_null() {
                 let mut fl_pid: DWORD = 0;
                 unsafe { GetWindowThreadProcessId(fl_hwnd, &mut fl_pid); }
                 if fl_pid == target_pid {
-                    let fwi = FLASHWINFO {
-                        cb_size: std::mem::size_of::<FLASHWINFO>() as UINT,
-                        hwnd: fl_hwnd,
-                        dw_flags: FLASHW_STOP,
-                        u_count: 0,
-                        dw_timeout: 0,
+                    let now = unsafe { GetTickCount64() };
+                    let last_ms = LAST_FLASH_STOP_MS.load(Ordering::Acquire);
+                    let is_self_echo = LAST_FLASH_STOP_HWND.load(Ordering::Acquire) == (fl_hwnd as usize)
+                        && now.saturating_sub(last_ms) < 250;
+                    // HSHELL_FLASH (0x8006) is always suppressed immediately.
+                    // HSHELL_REDRAW (0x0006) is also emitted by Qt6's first FLASHW_ALL|TIMERNOFG call;
+                    // suppress it for background KakaoTalk windows while ignoring our own FLASHW_STOP echo.
+                    let should_stop = if code == HSHELL_FLASH {
+                        true
+                    } else {
+                        !is_self_echo && unsafe { GetForegroundWindow() != fl_hwnd }
                     };
-                    unsafe { FlashWindowEx(&fwi); }
+                    if should_stop {
+                        stop_window_flash(fl_hwnd);
+                        PENDING_FLASH_HWND.store(fl_hwnd as usize, Ordering::Release);
+                        // One-shot 60ms confirmation timer (immediately killed on fire, zero polling!)
+                        unsafe { SetTimer(hwnd, TIMER_ID_FLASH_FOLLOWUP, 60, ptr::null()); }
+                    }
                 }
+            }
+        }
+        return 0;
+    }
+    if msg == WM_TIMER && wparam == TIMER_ID_FLASH_FOLLOWUP {
+        unsafe { KillTimer(hwnd, TIMER_ID_FLASH_FOLLOWUP); }
+        if SUPPRESS_FLASH_ENABLED.load(Ordering::Acquire) {
+            let fl_hwnd = PENDING_FLASH_HWND.swap(0, Ordering::AcqRel) as HWND;
+            if !fl_hwnd.is_null() && unsafe { IsWindow(fl_hwnd) != 0 && GetForegroundWindow() != fl_hwnd } {
+                stop_window_flash(fl_hwnd);
             }
         }
         return 0;
@@ -4402,6 +4458,9 @@ impl TrayIcon {
                 return None;
             }
             let shell_hooked = RegisterShellHookWindow(hwnd) != 0;
+            if !shell_hooked {
+                log_line(base_dir, &format!("Failed to register SHELLHOOK window on create (err={})", GetLastError()));
+            }
             let hotkey_parsed = parse_hotkey_spec(hotkey_spec);
             let mut hotkey_registered = false;
             if let Some((mods, vk)) = hotkey_parsed {
@@ -4425,6 +4484,23 @@ impl TrayIcon {
             };
             tray.add_or_modify(NIM_ADD);
             Some(tray)
+        }
+    }
+
+    fn rehook_shell(&mut self, base_dir: &Path) -> bool {
+        if self.hwnd.is_null() {
+            return false;
+        }
+        unsafe {
+            if self.shell_hooked {
+                DeregisterShellHookWindow(self.hwnd);
+                self.shell_hooked = false;
+            }
+            self.shell_hooked = RegisterShellHookWindow(self.hwnd) != 0;
+            if !self.shell_hooked {
+                log_line(base_dir, &format!("Failed to re-register SHELLHOOK window (err={})", GetLastError()));
+            }
+            self.shell_hooked
         }
     }
 
@@ -4769,6 +4845,7 @@ impl Drop for TrayIcon {
                 self.added = false;
             }
             if !self.hwnd.is_null() {
+                KillTimer(self.hwnd, TIMER_ID_FLASH_FOLLOWUP);
                 DestroyWindow(self.hwnd);
                 self.hwnd = ptr::null_mut();
             }
@@ -5673,6 +5750,9 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                 apply_dwm_no_anim_if_qwindow(h, true);
             }
         }
+        if suppress_flash {
+            stop_flash_all_kakao_windows(pid);
+        }
         if silent_send_default {
             silent_send = silent_send::SilentSendHandle::spawn(
                 pid,
@@ -5766,6 +5846,10 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                 TRAY_ACTION_READD => {
                     if let Some(ref mut ti) = tray_icon {
                         ti.add_or_modify(NIM_ADD);
+                        ti.rehook_shell(base_dir);
+                    }
+                    if suppress_flash {
+                        stop_flash_all_kakao_windows(pid);
                     }
                     // After Explorer restarts, Qt6 re-adds its own tray icon shortly -> reset tracker to re-hide
                     hidden_orig_tray_hwnd = ptr::null_mut();
@@ -5889,6 +5973,13 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                         IDM_TOGGLE_NO_FLASH => {
                             suppress_flash = !suppress_flash;
                             SUPPRESS_FLASH_ENABLED.store(suppress_flash, Ordering::Release);
+                            save_config_bool_field(base_dir, "suppress_taskbar_flash", suppress_flash);
+                            if suppress_flash {
+                                if let Some(ref mut ti) = tray_icon {
+                                    ti.rehook_shell(base_dir);
+                                }
+                                stop_flash_all_kakao_windows(pid);
+                            }
                         }
                         IDM_TOGGLE_HIDE_ORIG_TRAY => {
                             hide_orig_tray = !hide_orig_tray;
