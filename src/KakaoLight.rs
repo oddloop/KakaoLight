@@ -35,7 +35,7 @@ type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
 
-const VERSION_STR: &str = "2.6.1";
+const VERSION_STR: &str = "2.6.2";
 
 const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
@@ -157,7 +157,6 @@ const WM_APP_QUIT: UINT = 0x8002;
 const WM_APP_TRAY: UINT = 0x8003;
 const WM_APP_SHOW_FORCE: UINT = 0x8004;
 const QT_NOTIFYICON_MSG: UINT = 0x8065; // Qt 6 QWindowsSystemTrayIcon MYWM_NOTIFYICON (WM_APP + 101)
-const HSHELL_REDRAW: DWORD = 0x0006;
 const HSHELL_FLASH: DWORD = 0x8006;
 const FLASHW_STOP: DWORD = 0x0000_0000;
 const MOD_ALT: UINT = 0x0001;
@@ -3748,7 +3747,10 @@ impl CoverThreadHandle {
 fn pump_messages() {
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
-        while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+        for _ in 0..256 {
+            if PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) == 0 {
+                break;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -3807,8 +3809,6 @@ static TASKBAR_CREATED_MSG: AtomicUsize = AtomicUsize::new(0);
 static SHELL_HOOK_MSG: AtomicUsize = AtomicUsize::new(0);
 static SHELL_HOOK_KAKAO_PID: AtomicUsize = AtomicUsize::new(0);
 static SUPPRESS_FLASH_ENABLED: AtomicBool = AtomicBool::new(true);
-static LAST_FLASH_STOP_MS: AtomicU64 = AtomicU64::new(0);
-static LAST_FLASH_STOP_HWND: AtomicUsize = AtomicUsize::new(0);
 static PENDING_FLASH_HWND: AtomicUsize = AtomicUsize::new(0);
 static HOTKEY_CAPTURE_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -3816,12 +3816,26 @@ thread_local! {
     static TRAY_PENDING_ACTION: Cell<u32> = Cell::new(TRAY_ACTION_NONE);
 }
 
+fn is_visible_taskbar_kakao_window(h: HWND) -> bool {
+    if h.is_null() || unsafe { IsWindow(h) == 0 || IsWindowVisible(h) == 0 } {
+        return false;
+    }
+    let ex = unsafe { GetWindowLongW(h, GWL_EXSTYLE) as DWORD };
+    if (ex & WS_EX_TOOLWINDOW) != 0 {
+        return false;
+    }
+    let cls = hwnd_class_name(h);
+    if !cls.contains("QWindowIcon") {
+        return false;
+    }
+    let ttl = hwnd_window_text(h);
+    !ttl.is_empty() && ttl != "KakaoTalkUI"
+}
+
 fn stop_window_flash(hwnd: HWND) {
     if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
         return;
     }
-    LAST_FLASH_STOP_HWND.store(hwnd as usize, Ordering::Release);
-    LAST_FLASH_STOP_MS.store(unsafe { GetTickCount64() }, Ordering::Release);
     let fwi = FLASHWINFO {
         cb_size: std::mem::size_of::<FLASHWINFO>() as UINT,
         hwnd,
@@ -3836,11 +3850,7 @@ fn stop_flash_all_kakao_windows(pid: DWORD) {
     let scan = scan_kakao_windows(pid);
     let fg = unsafe { GetForegroundWindow() };
     for &h in &scan.all_hwnds {
-        if h == fg || unsafe { IsWindow(h) == 0 } {
-            continue;
-        }
-        let cls = hwnd_class_name(h);
-        if cls.contains("QWindowIcon") {
+        if h != fg && is_visible_taskbar_kakao_window(h) {
             stop_window_flash(h);
         }
     }
@@ -3848,33 +3858,21 @@ fn stop_flash_all_kakao_windows(pid: DWORD) {
 
 extern "system" fn tray_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let sh_msg = SHELL_HOOK_MSG.load(Ordering::Relaxed) as UINT;
-    if sh_msg != 0 && msg == sh_msg {
-        let code = wparam as DWORD;
-        if (code == HSHELL_FLASH || code == HSHELL_REDRAW) && SUPPRESS_FLASH_ENABLED.load(Ordering::Acquire) {
+    // Listen ONLY to HSHELL_FLASH (0x8006) — never HSHELL_REDRAW (0x0006):
+    // FlashWindowEx(FLASHW_STOP) emits HSHELL_REDRAW and NEVER HSHELL_FLASH,
+    // so self-feedback ping-pong loops are structurally impossible!
+    if sh_msg != 0 && msg == sh_msg && (wparam as DWORD) == HSHELL_FLASH {
+        if SUPPRESS_FLASH_ENABLED.load(Ordering::Acquire) {
             let target_pid = SHELL_HOOK_KAKAO_PID.load(Ordering::Acquire) as DWORD;
             let fl_hwnd = lparam as HWND;
-            if target_pid != 0 && !fl_hwnd.is_null() {
+            if target_pid != 0 && !fl_hwnd.is_null() && unsafe { IsWindowVisible(fl_hwnd) != 0 } {
                 let mut fl_pid: DWORD = 0;
                 unsafe { GetWindowThreadProcessId(fl_hwnd, &mut fl_pid); }
                 if fl_pid == target_pid {
-                    let now = unsafe { GetTickCount64() };
-                    let last_ms = LAST_FLASH_STOP_MS.load(Ordering::Acquire);
-                    let is_self_echo = LAST_FLASH_STOP_HWND.load(Ordering::Acquire) == (fl_hwnd as usize)
-                        && now.saturating_sub(last_ms) < 250;
-                    // HSHELL_FLASH (0x8006) is always suppressed immediately.
-                    // HSHELL_REDRAW (0x0006) is also emitted by Qt6's first FLASHW_ALL|TIMERNOFG call;
-                    // suppress it for background KakaoTalk windows while ignoring our own FLASHW_STOP echo.
-                    let should_stop = if code == HSHELL_FLASH {
-                        true
-                    } else {
-                        !is_self_echo && unsafe { GetForegroundWindow() != fl_hwnd }
-                    };
-                    if should_stop {
-                        stop_window_flash(fl_hwnd);
-                        PENDING_FLASH_HWND.store(fl_hwnd as usize, Ordering::Release);
-                        // One-shot 60ms confirmation timer (immediately killed on fire, zero polling!)
-                        unsafe { SetTimer(hwnd, TIMER_ID_FLASH_FOLLOWUP, 60, ptr::null()); }
-                    }
+                    stop_window_flash(fl_hwnd);
+                    PENDING_FLASH_HWND.store(fl_hwnd as usize, Ordering::Release);
+                    // One-shot 60ms confirmation timer (immediately killed on fire, zero polling!)
+                    unsafe { SetTimer(hwnd, TIMER_ID_FLASH_FOLLOWUP, 60, ptr::null()); }
                 }
             }
         }
@@ -3884,7 +3882,9 @@ extern "system" fn tray_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: 
         unsafe { KillTimer(hwnd, TIMER_ID_FLASH_FOLLOWUP); }
         if SUPPRESS_FLASH_ENABLED.load(Ordering::Acquire) {
             let fl_hwnd = PENDING_FLASH_HWND.swap(0, Ordering::AcqRel) as HWND;
-            if !fl_hwnd.is_null() && unsafe { IsWindow(fl_hwnd) != 0 && GetForegroundWindow() != fl_hwnd } {
+            if !fl_hwnd.is_null()
+                && unsafe { IsWindow(fl_hwnd) != 0 && IsWindowVisible(fl_hwnd) != 0 && GetForegroundWindow() != fl_hwnd }
+            {
                 stop_window_flash(fl_hwnd);
             }
         }
