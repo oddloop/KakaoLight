@@ -3,7 +3,10 @@
 // - Pure Rust + Win32 / COM IUIAutomation FFI (Zero external crates, Zero DLL injection)
 // - Default OFF; hooks & COM UIA thread are ONLY active while enabled!
 // - Intercepts unmodified Enter (in chat TextObjectTextArea) & Send button left-click
-//   (Shift+Click on Send button bypasses once to send WITH notification)
+//   to send silently via Send Options -> 조용히 보내기
+// - 1-time normal send WITH notification escape hatches:
+//   * Ctrl+Enter (keyboard, in chat TextObjectTextArea; Shift+Enter remains newline)
+//   * Shift+Click on Send button (mouse)
 // - Cloaks Qt6 MenuWindow at EVENT_OBJECT_CREATE (~15ms BEFORE ShowWindow!) via
 //   WS_EX_LAYERED(alpha=0) + WS_EX_TRANSPARENT + empty SetWindowRgn + offscreen SetWindowPos
 //   -> 0 visible pixels, 0 focus steal (WS_EX_NOACTIVATE), ~25-35ms roundtrip
@@ -56,6 +59,8 @@ const VK_ESCAPE: UINT = 0x1B;
 const VK_RIGHT: UINT = 0x27;
 const VK_LWIN: i32 = 0x5B;
 const VK_RWIN: i32 = 0x5C;
+const VK_LCONTROL: i32 = 0xA2;
+const VK_RCONTROL: i32 = 0xA3;
 
 const WM_QUIT: UINT = 0x0012;
 
@@ -370,17 +375,19 @@ struct BufferedKey {
     scan: u16,
     extended: bool,
     key_up: bool,
+    enter_trigger: Option<SendTrigger>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SendTrigger {
     Enter { extended: bool },
+    CtrlEnter { extended: bool },
     Click,
 }
 
 enum WorkerJob {
     RefreshCache(usize),
-    SilentSend { hwnd: usize, trigger: SendTrigger },
+    Send { hwnd: usize, trigger: SendTrigger },
     Stop,
 }
 
@@ -394,6 +401,9 @@ struct SilentShared {
     active_chat_hwnd: AtomicUsize,
     swallowed_enter: AtomicBool,
     swallowed_lbutton: AtomicBool,
+    phys_lctrl_down: AtomicBool,
+    phys_rctrl_down: AtomicBool,
+    suppress_ctrl_down: AtomicBool,
     popup_hwnd: AtomicUsize,
     popup_ready_event: AtomicUsize,
     hook_thread_id: AtomicUsize,
@@ -485,14 +495,45 @@ fn send_tagged_key_tap(vk: UINT, extended: bool) {
     send_tagged_key(vk as u16, scan, extended, true);
 }
 
-fn any_modifier_down() -> bool {
+fn shift_down() -> bool {
+    unsafe { GetAsyncKeyState(VK_SHIFT) < 0 }
+}
+
+fn alt_or_win_down() -> bool {
     unsafe {
-        GetAsyncKeyState(VK_SHIFT) < 0
-            || GetAsyncKeyState(VK_CONTROL) < 0
-            || GetAsyncKeyState(VK_MENU) < 0
+        GetAsyncKeyState(VK_MENU) < 0
             || GetAsyncKeyState(VK_LWIN) < 0
             || GetAsyncKeyState(VK_RWIN) < 0
     }
+}
+
+fn effective_ctrl_down(shared: &SilentShared) -> bool {
+    if shared.suppress_ctrl_down.load(Ordering::Acquire) {
+        shared.phys_lctrl_down.load(Ordering::Acquire)
+            || shared.phys_rctrl_down.load(Ordering::Acquire)
+    } else {
+        unsafe { GetAsyncKeyState(VK_CONTROL) < 0 }
+    }
+}
+
+/// Classifies an Enter keypress by modifier state:
+/// - `Some(false)` = unmodified Enter -> Silent send
+/// - `Some(true)`  = Ctrl-only + Enter -> Normal send (with notification)
+/// - `None`        = Shift+Enter (newline), Alt+Enter, Ctrl+Shift+Enter, Win+Enter, etc. -> pass through
+#[inline]
+fn classify_enter_modifiers(shift: bool, ctrl: bool, alt_or_win: bool) -> Option<bool> {
+    if alt_or_win || shift {
+        None
+    } else if ctrl {
+        Some(true)
+    } else {
+        Some(false)
+    }
+}
+
+#[inline]
+fn classify_enter_eff(shared: &SilentShared) -> Option<bool> {
+    classify_enter_modifiers(shift_down(), effective_ctrl_down(shared), alt_or_win_down())
 }
 
 fn non_shift_modifier_down() -> bool {
@@ -501,6 +542,63 @@ fn non_shift_modifier_down() -> bool {
             || GetAsyncKeyState(VK_MENU) < 0
             || GetAsyncKeyState(VK_LWIN) < 0
             || GetAsyncKeyState(VK_RWIN) < 0
+    }
+}
+
+struct CtrlSuppressGuard<'a> {
+    shared: &'a SilentShared,
+    released_lctrl: bool,
+    released_rctrl: bool,
+    ctrl_scan: u16,
+}
+
+impl<'a> CtrlSuppressGuard<'a> {
+    fn acquire_and_release_ctrl(shared: &'a SilentShared) -> Self {
+        shared.suppress_ctrl_down.store(true, Ordering::Release);
+        let l_down = unsafe { GetAsyncKeyState(VK_LCONTROL) < 0 };
+        let r_down = unsafe { GetAsyncKeyState(VK_RCONTROL) < 0 };
+        let generic_down = !l_down && !r_down && unsafe { GetAsyncKeyState(VK_CONTROL) < 0 };
+        // Use VK_CONTROL scan code (0x1D) because MapVirtualKeyW(VK_RCONTROL, 0) returns 0 on Korean layouts
+        let ctrl_scan = unsafe { crate::MapVirtualKeyW(VK_CONTROL as UINT, 0) } as u16;
+        if l_down {
+            send_tagged_key(VK_LCONTROL as u16, ctrl_scan, false, true);
+        }
+        if r_down {
+            send_tagged_key(VK_RCONTROL as u16, ctrl_scan, true, true);
+        }
+        if generic_down {
+            send_tagged_key(VK_CONTROL as u16, ctrl_scan, false, true);
+        }
+        if l_down || r_down || generic_down {
+            // Allow foreground Qt6 window to dequeue WM_KEYUP(VK_CONTROL) before IME commit / fallback Enter
+            thread::sleep(Duration::from_millis(5));
+        }
+        Self {
+            shared,
+            released_lctrl: l_down,
+            released_rctrl: r_down,
+            ctrl_scan,
+        }
+    }
+}
+
+impl Drop for CtrlSuppressGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.suppress_ctrl_down.store(false, Ordering::Release);
+        if self.released_lctrl && self.shared.phys_lctrl_down.load(Ordering::Acquire) {
+            send_tagged_key(VK_LCONTROL as u16, self.ctrl_scan, false, false);
+            // RIT FIFO self-healing check: if physical KEYUP raced right before SendInput,
+            // release immediately so Left Ctrl can NEVER remain stuck down.
+            if !self.shared.phys_lctrl_down.load(Ordering::Acquire) {
+                send_tagged_key(VK_LCONTROL as u16, self.ctrl_scan, false, true);
+            }
+        }
+        if self.released_rctrl && self.shared.phys_rctrl_down.load(Ordering::Acquire) {
+            send_tagged_key(VK_RCONTROL as u16, self.ctrl_scan, true, false);
+            if !self.shared.phys_rctrl_down.load(Ordering::Acquire) {
+                send_tagged_key(VK_RCONTROL as u16, self.ctrl_scan, true, true);
+            }
+        }
     }
 }
 
@@ -656,23 +754,87 @@ extern "system" fn low_level_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             let vk = kb.vk_code;
             let extended = (kb.flags & LLKHF_EXTENDED) != 0;
 
-            // Watchdog for in_flight (~30ms normally; force-release after 400ms so input can NEVER stall)
+            // Always track true physical Ctrl state (tagged synthetic SendInput already bypassed above)
+            if is_down || is_up {
+                if vk == VK_LCONTROL as UINT {
+                    shared.phys_lctrl_down.store(is_down, Ordering::Release);
+                    if is_down && shared.suppress_ctrl_down.load(Ordering::Acquire) {
+                        return 1;
+                    }
+                } else if vk == VK_RCONTROL as UINT {
+                    shared.phys_rctrl_down.store(is_down, Ordering::Release);
+                    if is_down && shared.suppress_ctrl_down.load(Ordering::Acquire) {
+                        return 1;
+                    }
+                } else if vk == VK_CONTROL as UINT
+                    && is_down
+                    && shared.suppress_ctrl_down.load(Ordering::Acquire)
+                {
+                    return 1;
+                }
+            }
+
+            // Watchdog for in_flight (~20-35ms normally; force-release after 400ms so input can NEVER stall)
             let mut in_flight = shared.in_flight.load(Ordering::Acquire);
             if in_flight {
                 let since = shared.in_flight_since_ms.load(Ordering::Acquire);
                 let now = unsafe { crate::GetTickCount64() };
                 if now.saturating_sub(since) > 400 {
                     shared.in_flight.store(false, Ordering::Release);
+                    shared.suppress_ctrl_down.store(false, Ordering::Release);
                     in_flight = false;
                 }
             }
 
             if in_flight {
-                // Consume key-up of the Enter that initiated this silent-send
-                if vk == VK_RETURN && is_up && shared.swallowed_enter.swap(false, Ordering::AcqRel) {
-                    return 1;
+                if vk == VK_RETURN {
+                    // Consume key-up of the Enter/Ctrl+Enter that initiated this send
+                    if is_up && shared.swallowed_enter.swap(false, Ordering::AcqRel) {
+                        return 1;
+                    }
+                    // Swallow OS auto-repeat while that Enter key is still physically held
+                    if is_down && shared.swallowed_enter.load(Ordering::Acquire) {
+                        return 1;
+                    }
+                    // Rapid-fire follow-up Enter (silent) or Ctrl+Enter (normal) queued with exact mode
+                    if is_down {
+                        if let Some(ctrl_enter) = classify_enter_eff(shared) {
+                            let active = shared.active_chat_hwnd.load(Ordering::Acquire) as HWND;
+                            let fg = unsafe { crate::GetForegroundWindow() };
+                            if !active.is_null() && fg == active {
+                                if let Ok(mut q) = shared.buffered_keys.try_lock() {
+                                    if q.len() < 64 {
+                                        if ctrl_enter && !shared.suppress_ctrl_down.load(Ordering::Acquire) {
+                                            shared.phys_lctrl_down.store(
+                                                unsafe { GetAsyncKeyState(VK_LCONTROL) < 0 },
+                                                Ordering::Release,
+                                            );
+                                            shared.phys_rctrl_down.store(
+                                                unsafe { GetAsyncKeyState(VK_RCONTROL) < 0 },
+                                                Ordering::Release,
+                                            );
+                                        }
+                                        shared.swallowed_enter.store(true, Ordering::Release);
+                                        let trigger = if ctrl_enter {
+                                            SendTrigger::CtrlEnter { extended }
+                                        } else {
+                                            SendTrigger::Enter { extended }
+                                        };
+                                        q.push_back(BufferedKey {
+                                            vk: vk as u16,
+                                            scan: kb.scan_code as u16,
+                                            extended,
+                                            key_up: false,
+                                            enter_trigger: Some(trigger),
+                                        });
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                // Buffer rapid-fire typing keys (never buffer modifiers, ESC, or Ctrl/Alt/Win combos)
+                // Buffer rapid-fire typing keys (never buffer modifiers, ESC, or active Ctrl/Alt/Win combos)
                 if (is_down || is_up)
                     && !is_modifier_vk(vk)
                     && vk != VK_ESCAPE
@@ -688,6 +850,7 @@ extern "system" fn low_level_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                                     scan: kb.scan_code as u16,
                                     extended,
                                     key_up: is_up,
+                                    enter_trigger: None,
                                 });
                                 return 1;
                             }
@@ -703,7 +866,8 @@ extern "system" fn low_level_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                         return 1;
                     }
                 } else if is_down {
-                    if !any_modifier_down() {
+                    if let Some(ctrl_enter) = classify_enter_eff(shared) {
+                        let plain_enter = !ctrl_enter;
                         let fg = unsafe { crate::GetForegroundWindow() };
                         if !fg.is_null() {
                             let mut fpid: DWORD = 0;
@@ -711,27 +875,49 @@ extern "system" fn low_level_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                             if fpid == shared.kakao_pid {
                                 let owner = shared.owner_hwnd.load(Ordering::Acquire) as HWND;
                                 if is_kakao_chat_window(fg, owner) {
-                                    // Fast-skip rooms positively verified to have a footer with NO '전송 옵션' (e.g. 나와의 채팅)
-                                    let known_no_opt = shared
-                                        .cache
-                                        .try_lock()
-                                        .ok()
-                                        .and_then(|m| {
-                                            m.get(&(fg as usize))
-                                                .map(|c| c.footer_found && c.has_send_btn && !c.has_send_opt)
-                                        })
-                                        .unwrap_or(false);
+                                    // For plain Enter, fast-skip rooms positively verified to have a footer
+                                    // with NO '전송 옵션' (e.g. 나와의 채팅). For Ctrl+Enter, ALWAYS intercept
+                                    // so Ctrl+Enter consistently performs normal send in every chat room.
+                                    let known_no_opt = if plain_enter {
+                                        shared
+                                            .cache
+                                            .try_lock()
+                                            .ok()
+                                            .and_then(|m| {
+                                                m.get(&(fg as usize))
+                                                    .map(|c| c.footer_found && c.has_send_btn && !c.has_send_opt)
+                                            })
+                                            .unwrap_or(false)
+                                    } else {
+                                        false
+                                    };
                                     if !known_no_opt && !has_blocking_popup_visible(shared.kakao_pid) {
+                                        if ctrl_enter {
+                                            // Sync physical Ctrl state with OS ground truth (heals any missed UAC key-up)
+                                            shared.phys_lctrl_down.store(
+                                                unsafe { GetAsyncKeyState(VK_LCONTROL) < 0 },
+                                                Ordering::Release,
+                                            );
+                                            shared.phys_rctrl_down.store(
+                                                unsafe { GetAsyncKeyState(VK_RCONTROL) < 0 },
+                                                Ordering::Release,
+                                            );
+                                        }
                                         let now = unsafe { crate::GetTickCount64() };
                                         shared.swallowed_enter.store(true, Ordering::Release);
                                         shared.active_chat_hwnd.store(fg as usize, Ordering::Release);
                                         shared.in_flight_since_ms.store(now, Ordering::Release);
                                         shared.in_flight.store(true, Ordering::Release);
+                                        let trigger = if ctrl_enter {
+                                            SendTrigger::CtrlEnter { extended }
+                                        } else {
+                                            SendTrigger::Enter { extended }
+                                        };
                                         send_job(
                                             shared,
-                                            WorkerJob::SilentSend {
+                                            WorkerJob::Send {
                                                 hwnd: fg as usize,
-                                                trigger: SendTrigger::Enter { extended },
+                                                trigger,
                                             },
                                         );
                                         return 1;
@@ -740,6 +926,8 @@ extern "system" fn low_level_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                             }
                         }
                     }
+                    // Clear any stale swallowed_enter when passing a non-swallowed Enter down
+                    shared.swallowed_enter.store(false, Ordering::Release);
                 }
             }
         }
@@ -809,7 +997,7 @@ extern "system" fn low_level_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
                                         shared.in_flight.store(true, Ordering::Release);
                                         send_job(
                                             shared,
-                                            WorkerJob::SilentSend {
+                                            WorkerJob::Send {
                                                 hwnd: root as usize,
                                                 trigger: SendTrigger::Click,
                                             },
@@ -904,26 +1092,84 @@ fn wait_popup_closed(pop: HWND, max_ms: u64) {
     }
 }
 
+fn is_focused_in_chat_input(uia: &UiaClient, kakao_pid: DWORD) -> bool {
+    if let Some(foc) = uia.get_focused_element() {
+        let fpid = foc.process_id() as DWORD;
+        let cls = foc.class_name();
+        fpid == kakao_pid && (cls.starts_with("TextObjectTextArea") || cls.starts_with("ChatInput"))
+    } else {
+        false
+    }
+}
+
+fn execute_single_normal_send(uia: &UiaClient, shared: &SilentShared, hwnd: HWND, extended: bool) {
+    if hwnd.is_null() || unsafe { crate::IsWindow(hwnd) == 0 } {
+        return;
+    }
+
+    // 1. Verify keyboard focus is actually inside ChatInput TextObjectTextArea!
+    if !is_focused_in_chat_input(uia, shared.kakao_pid) {
+        // Focus is in search bar (Ctrl+F), rename dialog, list, etc. -> replay native Enter (with Ctrl intact)!
+        send_tagged_key_tap(VK_RETURN, extended);
+        return;
+    }
+
+    if unsafe { crate::GetForegroundWindow() } != hwnd {
+        return;
+    }
+
+    // 2. Temporarily release Ctrl (RAII-restored if still physically held) so IME commit & fallback Enter
+    //    are never misinterpreted as Ctrl+Right or Ctrl+Enter (newline).
+    let _ctrl_guard = CtrlSuppressGuard::acquire_and_release_ctrl(shared);
+
+    // 3. Commit active Korean/CJK IME preedit before checking/invoking Send
+    if unsafe { crate::GetForegroundWindow() } == hwnd {
+        send_tagged_key_tap(VK_RIGHT, true);
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // 4. Invoke native '전송' button directly (sends WITH notification, zero popup!)
+    let btns = find_footer_and_update_cache(uia, shared, hwnd);
+    if let Some(ref sb) = btns.send_btn {
+        if sb.is_enabled() {
+            if sb.invoke() {
+                return;
+            }
+        } else {
+            // Input is empty (Send button disabled) -> do nothing (never leak newline)
+            return;
+        }
+    }
+
+    // Fallback if UIA couldn't locate/invoke the Send button -> send clean unmodified Enter
+    log_line(
+        &shared.base_dir,
+        &format!(
+            "NormalSend (Ctrl+Enter) fallback (footer={}, has_send={}) -> native Enter",
+            btns.footer_found,
+            btns.send_btn.is_some()
+        ),
+    );
+    if unsafe { crate::GetForegroundWindow() } == hwnd {
+        send_tagged_key_tap(VK_RETURN, extended);
+        // Wait briefly before CtrlSuppressGuard::drop restores Ctrl so Qt6 dequeues unmodified Enter
+        thread::sleep(Duration::from_millis(12));
+    }
+}
+
 fn execute_single_silent_send(uia: &UiaClient, shared: &SilentShared, hwnd: HWND, trigger: SendTrigger) {
     if hwnd.is_null() || unsafe { crate::IsWindow(hwnd) == 0 } {
         return;
     }
     let trig_name = match trigger {
         SendTrigger::Enter { .. } => "Enter",
+        SendTrigger::CtrlEnter { .. } => "CtrlEnter",
         SendTrigger::Click => "Click",
     };
 
     // 1. For Enter, verify keyboard focus is actually inside ChatInput TextObjectTextArea!
     if let SendTrigger::Enter { extended } = trigger {
-        let in_chat_input = if let Some(foc) = uia.get_focused_element() {
-            let fpid = foc.process_id() as DWORD;
-            let cls = foc.class_name();
-            fpid == shared.kakao_pid
-                && (cls.starts_with("TextObjectTextArea") || cls.starts_with("ChatInput"))
-        } else {
-            false
-        };
-        if !in_chat_input {
+        if !is_focused_in_chat_input(uia, shared.kakao_pid) {
             // Focus is in search bar (Ctrl+F), rename dialog, list, etc. -> replay native Enter!
             send_tagged_key_tap(VK_RETURN, extended);
             return;
@@ -943,9 +1189,11 @@ fn execute_single_silent_send(uia: &UiaClient, shared: &SilentShared, hwnd: HWND
         None => {
             // Room does not support '전송 옵션' (e.g., 나와의 채팅) -> fallback to normal send
             match trigger {
-                SendTrigger::Enter { extended } => send_tagged_key_tap(VK_RETURN, extended),
+                SendTrigger::Enter { extended } | SendTrigger::CtrlEnter { extended } => {
+                    send_tagged_key_tap(VK_RETURN, extended);
+                }
                 SendTrigger::Click => {
-                    if let Some(sb) = btns.send_btn {
+                    if let Some(ref sb) = btns.send_btn {
                         if sb.is_enabled() {
                             let _ = sb.invoke();
                         }
@@ -958,7 +1206,7 @@ fn execute_single_silent_send(uia: &UiaClient, shared: &SilentShared, hwnd: HWND
 
     if !opt.is_enabled() {
         // Input empty (or only normal Send is enabled for a special attachment)
-        if let Some(sb) = btns.send_btn {
+        if let Some(ref sb) = btns.send_btn {
             if sb.is_enabled() {
                 let _ = sb.invoke();
             }
@@ -1022,7 +1270,7 @@ fn execute_single_silent_send(uia: &UiaClient, shared: &SilentShared, hwnd: HWND
                 trig_name, opt_invoked, pop as usize, item_count
             ),
         );
-        if let Some(sb) = btns.send_btn {
+        if let Some(ref sb) = btns.send_btn {
             if sb.is_enabled() {
                 let _ = sb.invoke();
             }
@@ -1030,7 +1278,22 @@ fn execute_single_silent_send(uia: &UiaClient, shared: &SilentShared, hwnd: HWND
     }
 }
 
-fn handle_silent_send_with_replay(uia: &UiaClient, shared: &SilentShared, hwnd: HWND, initial: SendTrigger) {
+fn drain_buffered_until_next_trigger(
+    q: &mut VecDeque<BufferedKey>,
+) -> (Vec<BufferedKey>, Option<SendTrigger>) {
+    let mut next_trigger: Option<SendTrigger> = None;
+    let mut to_replay: Vec<BufferedKey> = Vec::new();
+    while let Some(k) = q.pop_front() {
+        if let Some(trig) = k.enter_trigger {
+            next_trigger = Some(trig);
+            break;
+        }
+        to_replay.push(k);
+    }
+    (to_replay, next_trigger)
+}
+
+fn handle_send_with_replay(uia: &UiaClient, shared: &SilentShared, hwnd: HWND, initial: SendTrigger) {
     let mut cur_trigger = initial;
     let mut chain_count = 0u32;
 
@@ -1038,38 +1301,33 @@ fn handle_silent_send_with_replay(uia: &UiaClient, shared: &SilentShared, hwnd: 
         shared
             .in_flight_since_ms
             .store(unsafe { crate::GetTickCount64() }, Ordering::Release);
-        execute_single_silent_send(uia, shared, hwnd, cur_trigger);
-
-        // Drain keys typed during the ~30ms silent-send transaction up to the next Enter
-        let mut next_enter: Option<bool> = None;
-        let mut to_replay: Vec<BufferedKey> = Vec::new();
-        if let Ok(mut q) = shared.buffered_keys.lock() {
-            while let Some(k) = q.pop_front() {
-                if k.vk == VK_RETURN as u16 && !k.key_up {
-                    next_enter = Some(k.extended);
-                    // Also discard immediate matching Enter key-up if already queued
-                    if let Some(front) = q.front() {
-                        if front.vk == VK_RETURN as u16 && front.key_up {
-                            q.pop_front();
-                        }
-                    }
-                    break;
-                }
-                to_replay.push(k);
+        match cur_trigger {
+            SendTrigger::CtrlEnter { extended } => {
+                execute_single_normal_send(uia, shared, hwnd, extended);
+            }
+            SendTrigger::Enter { .. } | SendTrigger::Click => {
+                execute_single_silent_send(uia, shared, hwnd, cur_trigger);
             }
         }
+
+        // Drain keys typed during the ~20-35ms send transaction up to the next Enter / Ctrl+Enter trigger
+        let (to_replay, next_trigger) = if let Ok(mut q) = shared.buffered_keys.lock() {
+            drain_buffered_until_next_trigger(&mut q)
+        } else {
+            (Vec::new(), None)
+        };
 
         for k in &to_replay {
             send_tagged_key(k.vk, k.scan, k.extended, k.key_up);
         }
 
-        if let Some(ext) = next_enter {
+        if let Some(trig) = next_trigger {
             if chain_count < 8 && unsafe { crate::GetForegroundWindow() } == hwnd {
                 chain_count += 1;
                 if !to_replay.is_empty() {
                     thread::sleep(Duration::from_millis(16));
                 }
-                cur_trigger = SendTrigger::Enter { extended: ext };
+                cur_trigger = trig;
                 continue;
             }
         }
@@ -1084,7 +1342,9 @@ fn handle_silent_send_with_replay(uia: &UiaClient, shared: &SilentShared, hwnd: 
         .unwrap_or_default();
     shared.in_flight.store(false, Ordering::Release);
     for k in leftovers {
-        send_tagged_key(k.vk, k.scan, k.extended, k.key_up);
+        if k.enter_trigger.is_none() {
+            send_tagged_key(k.vk, k.scan, k.extended, k.key_up);
+        }
     }
 }
 
@@ -1120,6 +1380,9 @@ impl SilentSendHandle {
             active_chat_hwnd: AtomicUsize::new(0),
             swallowed_enter: AtomicBool::new(false),
             swallowed_lbutton: AtomicBool::new(false),
+            phys_lctrl_down: AtomicBool::new(false),
+            phys_rctrl_down: AtomicBool::new(false),
+            suppress_ctrl_down: AtomicBool::new(false),
             popup_hwnd: AtomicUsize::new(0),
             popup_ready_event: AtomicUsize::new(ready_ev as usize),
             hook_thread_id: AtomicUsize::new(0),
@@ -1173,14 +1436,23 @@ impl SilentSendHandle {
                             }
                         }
                     }
-                    WorkerJob::SilentSend { hwnd, trigger } => {
+                    WorkerJob::Send { hwnd, trigger } => {
                         if let Some(ref u) = uia {
-                            handle_silent_send_with_replay(u, &s_worker, hwnd as HWND, trigger);
+                            handle_send_with_replay(u, &s_worker, hwnd as HWND, trigger);
                         } else {
                             // UIA unavailable -> replay native Enter cleanly
                             s_worker.in_flight.store(false, Ordering::Release);
-                            if let SendTrigger::Enter { extended } = trigger {
-                                send_tagged_key_tap(VK_RETURN, extended);
+                            match trigger {
+                                SendTrigger::Enter { extended } => {
+                                    send_tagged_key_tap(VK_RETURN, extended);
+                                }
+                                SendTrigger::CtrlEnter { extended } => {
+                                    let _ctrl_guard =
+                                        CtrlSuppressGuard::acquire_and_release_ctrl(&s_worker);
+                                    send_tagged_key_tap(VK_RETURN, extended);
+                                    thread::sleep(Duration::from_millis(12));
+                                }
+                                SendTrigger::Click => {}
                             }
                         }
                     }
@@ -1324,5 +1596,241 @@ impl SilentSendHandle {
         }
 
         log_line(&self.shared.base_dir, "Disabled default silent send");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_shared() -> SilentShared {
+        SilentShared {
+            kakao_pid: 0,
+            owner_hwnd: AtomicUsize::new(0),
+            base_dir: PathBuf::from("."),
+            armed: AtomicBool::new(false),
+            in_flight: AtomicBool::new(false),
+            in_flight_since_ms: AtomicU64::new(0),
+            active_chat_hwnd: AtomicUsize::new(0),
+            swallowed_enter: AtomicBool::new(false),
+            swallowed_lbutton: AtomicBool::new(false),
+            phys_lctrl_down: AtomicBool::new(false),
+            phys_rctrl_down: AtomicBool::new(false),
+            suppress_ctrl_down: AtomicBool::new(false),
+            popup_hwnd: AtomicUsize::new(0),
+            popup_ready_event: AtomicUsize::new(0),
+            hook_thread_id: AtomicUsize::new(0),
+            cache: Mutex::new(HashMap::new()),
+            buffered_keys: Mutex::new(VecDeque::new()),
+            tx: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn test_classify_enter_modifiers() {
+        // Plain Enter -> silent send (false)
+        assert_eq!(classify_enter_modifiers(false, false, false), Some(false));
+        // Ctrl+Enter -> normal send (true)
+        assert_eq!(classify_enter_modifiers(false, true, false), Some(true));
+        // Shift+Enter -> newline pass-through (None)
+        assert_eq!(classify_enter_modifiers(true, false, false), None);
+        // Ctrl+Shift+Enter -> pass-through (None)
+        assert_eq!(classify_enter_modifiers(true, true, false), None);
+        // Alt+Enter / Win+Enter / Ctrl+Alt+Enter -> pass-through (None)
+        assert_eq!(classify_enter_modifiers(false, false, true), None);
+        assert_eq!(classify_enter_modifiers(false, true, true), None);
+        assert_eq!(classify_enter_modifiers(true, false, true), None);
+        assert_eq!(classify_enter_modifiers(true, true, true), None);
+    }
+
+    #[test]
+    fn test_effective_ctrl_down_during_suppress() {
+        let s = make_test_shared();
+        s.suppress_ctrl_down.store(true, Ordering::Release);
+        assert!(!effective_ctrl_down(&s));
+
+        s.phys_lctrl_down.store(true, Ordering::Release);
+        assert!(effective_ctrl_down(&s));
+
+        s.phys_lctrl_down.store(false, Ordering::Release);
+        s.phys_rctrl_down.store(true, Ordering::Release);
+        assert!(effective_ctrl_down(&s));
+
+        s.phys_rctrl_down.store(false, Ordering::Release);
+        assert!(!effective_ctrl_down(&s));
+    }
+
+    #[test]
+    fn test_drain_buffered_preserves_silent_normal_and_shift_newline() {
+        let mut q = VecDeque::new();
+        // Rapid typing "a" + Shift+Enter (literal, enter_trigger=None) + "b" + Ctrl+Enter (normal)
+        // + "c" + Enter (silent) + trailing "d"
+        q.push_back(BufferedKey { vk: b'A' as u16, scan: 0, extended: false, key_up: false, enter_trigger: None });
+        q.push_back(BufferedKey { vk: VK_RETURN as u16, scan: 0, extended: false, key_up: false, enter_trigger: None });
+        q.push_back(BufferedKey { vk: VK_RETURN as u16, scan: 0, extended: false, key_up: true, enter_trigger: None });
+        q.push_back(BufferedKey { vk: b'B' as u16, scan: 0, extended: false, key_up: false, enter_trigger: None });
+        q.push_back(BufferedKey {
+            vk: VK_RETURN as u16,
+            scan: 0,
+            extended: false,
+            key_up: false,
+            enter_trigger: Some(SendTrigger::CtrlEnter { extended: false }),
+        });
+        q.push_back(BufferedKey { vk: b'C' as u16, scan: 0, extended: false, key_up: false, enter_trigger: None });
+        q.push_back(BufferedKey {
+            vk: VK_RETURN as u16,
+            scan: 0,
+            extended: true,
+            key_up: false,
+            enter_trigger: Some(SendTrigger::Enter { extended: true }),
+        });
+        q.push_back(BufferedKey { vk: b'D' as u16, scan: 0, extended: false, key_up: false, enter_trigger: None });
+
+        let (seg1, trig1) = drain_buffered_until_next_trigger(&mut q);
+        assert_eq!(seg1.len(), 4); // A, literal Enter down/up (Shift+Enter), B
+        assert_eq!(trig1, Some(SendTrigger::CtrlEnter { extended: false }));
+
+        let (seg2, trig2) = drain_buffered_until_next_trigger(&mut q);
+        assert_eq!(seg2.len(), 1); // C
+        assert_eq!(seg2[0].vk, b'C' as u16);
+        assert_eq!(trig2, Some(SendTrigger::Enter { extended: true }));
+
+        let (seg3, trig3) = drain_buffered_until_next_trigger(&mut q);
+        assert_eq!(seg3.len(), 1); // D
+        assert_eq!(seg3[0].vk, b'D' as u16);
+        assert_eq!(trig3, None);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    #[ignore] // Live Win32 WH_KEYBOARD_LL + SendInput verification (run explicitly with -- --ignored)
+    fn test_live_ctrl_suppress_guard_win32() {
+        fn send_untagged_key(vk: u16, scan: u16, extended: bool, key_up: bool) {
+            let mut flags: DWORD = 0;
+            if extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if key_up {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            let inp = KEYBDINPUT_RAW {
+                type_: INPUT_KEYBOARD,
+                _pad0: 0,
+                w_vk: vk,
+                w_scan: scan,
+                dw_flags: flags,
+                time: 0,
+                _pad1: 0,
+                dw_extra_info: 0,
+                _union_pad: 0,
+            };
+            unsafe {
+                SendInput(1, &inp, std::mem::size_of::<KEYBDINPUT_RAW>() as i32);
+            }
+        }
+
+        let shared = Arc::new(make_test_shared());
+        SILENT_SHARED_PTR.store(Arc::as_ptr(&shared) as usize, Ordering::Release);
+
+        let ready_ev = unsafe { crate::CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        let ready_addr = ready_ev as usize;
+        let s_hook = Arc::clone(&shared);
+        let hook_join = thread::spawn(move || {
+            let tid = unsafe { crate::GetCurrentThreadId() };
+            s_hook.hook_thread_id.store(tid as usize, Ordering::Release);
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            unsafe {
+                crate::PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, 0);
+                let hinst = crate::GetModuleHandleW(ptr::null());
+                let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard_proc, hinst, 0);
+                assert!(!kb_hook.is_null(), "SetWindowsHookExW failed");
+                crate::SetEvent(ready_addr as HANDLE);
+                while crate::GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                    crate::TranslateMessage(&msg);
+                    crate::DispatchMessageW(&msg);
+                }
+                UnhookWindowsHookEx(kb_hook);
+            }
+        });
+
+        unsafe {
+            crate::WaitForSingleObject(ready_ev, 2000);
+            crate::CloseHandle(ready_ev);
+        }
+
+        let ctrl_scan = unsafe { crate::MapVirtualKeyW(VK_CONTROL as UINT, 0) } as u16;
+        assert_ne!(ctrl_scan, 0, "VK_CONTROL scan code should be non-zero");
+
+        // Ensure clean starting state
+        assert!(unsafe { GetAsyncKeyState(VK_CONTROL) >= 0 }, "Ctrl must not be physically held during test");
+
+        // --- Case 1: Left Ctrl held throughout + hardware key-repeat swallowed ---
+        send_untagged_key(VK_LCONTROL as u16, ctrl_scan, false, false);
+        thread::sleep(Duration::from_millis(15));
+        assert!(unsafe { GetAsyncKeyState(VK_LCONTROL) < 0 });
+        assert!(unsafe { GetAsyncKeyState(VK_CONTROL) < 0 });
+        assert!(shared.phys_lctrl_down.load(Ordering::Acquire));
+
+        {
+            let _guard = CtrlSuppressGuard::acquire_and_release_ctrl(&shared);
+            assert!(shared.suppress_ctrl_down.load(Ordering::Acquire));
+            assert!(unsafe { GetAsyncKeyState(VK_LCONTROL) >= 0 }, "OS LCtrl must be UP inside guard");
+            assert!(unsafe { GetAsyncKeyState(VK_CONTROL) >= 0 }, "OS Ctrl must be UP inside guard");
+            assert!(effective_ctrl_down(&shared), "effective_ctrl_down must still reflect physical LCtrl");
+
+            // Simulate hardware auto-repeat of LCtrl down while guard is active
+            send_untagged_key(VK_LCONTROL as u16, ctrl_scan, false, false);
+            thread::sleep(Duration::from_millis(10));
+            assert!(unsafe { GetAsyncKeyState(VK_CONTROL) >= 0 }, "auto-repeat LCtrl down must be swallowed");
+        }
+        thread::sleep(Duration::from_millis(10));
+        assert!(!shared.suppress_ctrl_down.load(Ordering::Acquire));
+        assert!(unsafe { GetAsyncKeyState(VK_LCONTROL) < 0 }, "LCtrl must be restored while still physically held");
+
+        send_untagged_key(VK_LCONTROL as u16, ctrl_scan, false, true);
+        thread::sleep(Duration::from_millis(15));
+        assert!(!shared.phys_lctrl_down.load(Ordering::Acquire));
+        assert!(unsafe { GetAsyncKeyState(VK_CONTROL) >= 0 }, "LCtrl must be cleanly UP after release");
+
+        // --- Case 2: Left Ctrl physically released MID-GUARD (must NEVER stick down!) ---
+        send_untagged_key(VK_LCONTROL as u16, ctrl_scan, false, false);
+        thread::sleep(Duration::from_millis(15));
+        assert!(unsafe { GetAsyncKeyState(VK_CONTROL) < 0 });
+        {
+            let _guard = CtrlSuppressGuard::acquire_and_release_ctrl(&shared);
+            assert!(unsafe { GetAsyncKeyState(VK_CONTROL) >= 0 });
+            // User releases Left Ctrl during the ~15ms send window
+            send_untagged_key(VK_LCONTROL as u16, ctrl_scan, false, true);
+            thread::sleep(Duration::from_millis(10));
+            assert!(!shared.phys_lctrl_down.load(Ordering::Acquire));
+        }
+        thread::sleep(Duration::from_millis(10));
+        assert!(unsafe { GetAsyncKeyState(VK_LCONTROL) >= 0 }, "LCtrl must NOT stick down after mid-guard release");
+        assert!(unsafe { GetAsyncKeyState(VK_CONTROL) >= 0 }, "Ctrl must NOT stick down after mid-guard release");
+
+        // --- Case 3: Right Ctrl (extended key on Korean layout) ---
+        send_untagged_key(VK_RCONTROL as u16, ctrl_scan, true, false);
+        thread::sleep(Duration::from_millis(15));
+        assert!(unsafe { GetAsyncKeyState(VK_RCONTROL) < 0 });
+        assert!(unsafe { GetAsyncKeyState(VK_CONTROL) < 0 });
+        assert!(shared.phys_rctrl_down.load(Ordering::Acquire));
+        {
+            let _guard = CtrlSuppressGuard::acquire_and_release_ctrl(&shared);
+            assert!(unsafe { GetAsyncKeyState(VK_RCONTROL) >= 0 }, "OS RCtrl must be UP inside guard");
+            assert!(unsafe { GetAsyncKeyState(VK_CONTROL) >= 0 }, "OS Ctrl must be UP inside guard");
+            assert!(effective_ctrl_down(&shared));
+        }
+        thread::sleep(Duration::from_millis(10));
+        assert!(unsafe { GetAsyncKeyState(VK_RCONTROL) < 0 }, "RCtrl must be restored while still physically held");
+        send_untagged_key(VK_RCONTROL as u16, ctrl_scan, true, true);
+        thread::sleep(Duration::from_millis(15));
+        assert!(!shared.phys_rctrl_down.load(Ordering::Acquire));
+        assert!(unsafe { GetAsyncKeyState(VK_CONTROL) >= 0 }, "RCtrl must be cleanly UP after release");
+
+        // Teardown hook thread cleanly
+        let tid = shared.hook_thread_id.load(Ordering::Acquire) as DWORD;
+        unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0); }
+        let _ = hook_join.join();
+        SILENT_SHARED_PTR.store(0, Ordering::Release);
     }
 }

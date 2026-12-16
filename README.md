@@ -20,7 +20,7 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
 - **알림 클릭 시 채팅창만 열기 (`solo_chat_on_notify`)**: 알림을 눌러 개별 채팅방을 열 때 메인창이 같이 따라 뜨는 동작을 억제합니다. 숨겨(스태시) 둔 채팅창도 알림 클릭이나 목록 더블클릭 시 Qt6 네이티브 복원으로 즉시 해당 창만(옵션 OFF 시 숨겨둔 창 전체를 뒤로 함께) 복원합니다.
 - **최소화 시 트레이로 이동 (`minimize_to_tray`)**: 메인창을 최소화하면 작업표시줄 대신 트레이로 바로 숨기고, Qt6 네이티브 트레이 메시지(`0x8065`) 동기화로 닫기(`X`) 버튼도 꼬이지 않게 유지합니다.
 - **작업표시줄 깜박임 차단 (`suppress_taskbar_flash`)**: `SHELLHOOK`으로 카카오톡 창의 주황색 깜박임만 선택적으로 끕니다.
-- **기본 조용히 보내기 (`silent_send_default`, 기본 OFF)**: 켜면 채팅창의 일반 `Enter` 입력과 `전송` 버튼 클릭을 외부 UI Automation으로 가로채어 팝업 깜빡임 없이(0-pixel 투명 클로킹) `전송 옵션 → 조용히 보내기`로 보냅니다. 알림을 포함해 1회 전송하고 싶을 때는 `Shift + 전송 클릭`으로 우회할 수 있습니다. (끄면 훅/UIA가 즉시 해제되어 오버헤드 0)
+- **기본 조용히 보내기 (`silent_send_default`, 기본 OFF)**: 켜면 채팅창의 일반 `Enter` 입력과 `전송` 버튼 클릭을 외부 UI Automation으로 가로채어 팝업 깜빡임 없이(0-pixel 투명 클로킹) `전송 옵션 → 조용히 보내기`로 보냅니다. 알림을 포함해 1회 일반 전송하고 싶을 때는 **`Ctrl + Enter`** 또는 **`Shift + 전송 클릭`**으로 바로 우회할 수 있습니다(`Shift + Enter`는 기존처럼 줄바꿈 유지). (끄면 훅/UIA가 즉시 해제되어 오버헤드 0)
 - **창 애니메이션 끄기 (`disable_window_animations`, 기본 ON)**: 다른 앱의 Windows 애니메이션 설정은 건드리지 않고, 카카오톡 창에만 DWM 전환 비활성화(`DWMWA_TRANSITIONS_FORCEDISABLED`)를 적용해 토글·알림 복귀 시 작업표시줄 모션 없이 0프레임 즉반 스냅을 유지합니다.
 - **하단 광고 제거 (`cover_bottom_banner` / `cover_mode`)**: 트레이 우클릭 → **`하단 광고 제거`**에서 재시작 없이 실시간 전환·저장할 수 있습니다.
   - **잘라내기 (`"crop"`, 기본)**: WebView2 광고 컨테이너(자식/소유 Qt 팝업, MOMENT/AdFit, Legacy/Intermediate D3D 렌더러)를 숨기고, `SetWindowRgn` + `DWMWA_BORDER_MARGINS`(미지원/거부 시 프레임 스타일 정리 + `DWMWCP_DONOTROUND`)로 하단 광고 영역·유령 그림자·상단 흰 줄 없이 창 밑단을 깔끔하게 컷팅합니다. `block_webview2: true` 환경과 다중 창 0-pixel 커튼 복원과도 충돌 없이 동작합니다. *(참고: `DWMWA_BORDER_MARGINS` 미지원 빌드에서는 창 그림자·하단 리사이즈·Snap Assist가 제한되며 상단·좌·우 가장자리 리사이즈는 유지됩니다.)*
@@ -99,7 +99,7 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
 | `cover_bottom_banner` | `false` | `true` 시 하단 광고 제거 활성화 (트레이 메뉴에서 실시간 전환·저장 가능) |
 | `cover_mode` | `"crop"` | `"crop"`(창 하단 컷팅 + 광고 WebView2 숨김) / `"child"`(덮기, 그림자·하단 리사이즈·스냅 유지) / `"popup"` |
 | `toggle_hotkey` | ``"Alt+`"`` | 전역 토글 단축키 (트레이 우클릭 `단축키 변경`으로 실시간 변경·저장 가능, `""`이면 비활성화) |
-| `silent_send_default` | `false` | `true` 시 채팅창 일반 `Enter`·`전송` 클릭을 기본 `조용히 보내기`로 리다이렉트 (`Shift+전송 클릭`으로 1회 일반 전송) |
+| `silent_send_default` | `false` | `true` 시 채팅창 일반 `Enter`·`전송` 클릭을 기본 `조용히 보내기`로 리다이렉트 (`Ctrl+Enter` / `Shift+전송 클릭`으로 1회 일반 전송, `Shift+Enter` 줄바꿈) |
 | `disable_window_animations` | `true` | 카카오톡 창에만 DWM 최소화·복귀·열기 애니메이션을 꺼 즉반 스냅 유지 (타 앱 영향 없음) |
 | `start_hidden` | `true` | 로그인 상태에서 시작 시 트레이로 숨겨 기동 |
 | `solo_chat_on_notify` | `true` | 알림 클릭으로 채팅창 열 때 메인창 자동 팝업 억제 |
