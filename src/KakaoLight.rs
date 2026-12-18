@@ -35,7 +35,7 @@ type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
 
-const VERSION_STR: &str = "2.6.4";
+const VERSION_STR: &str = "2.6.5";
 
 const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
@@ -428,6 +428,15 @@ struct NOTIFYICONDATAW {
 }
 
 #[repr(C)]
+struct NOTIFYICONIDENTIFIER {
+    cb_size: DWORD,
+    hwnd: HWND,
+    u_id: UINT,
+    guid_item: GUID,
+}
+const _: () = assert!(std::mem::size_of::<NOTIFYICONIDENTIFIER>() == 40);
+
+#[repr(C)]
 struct PROCESSENTRY32W {
     dw_size: DWORD,
     cnt_usage: DWORD,
@@ -659,6 +668,7 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     fn Shell_NotifyIconW(dw_message: DWORD, lp_data: *const NOTIFYICONDATAW) -> BOOL;
+    fn Shell_NotifyIconGetRect(identifier: *const NOTIFYICONIDENTIFIER, icon_location: *mut RECT) -> HRESULT;
     fn ExtractIconExW(file: *const u16, idx: i32, large: *mut HANDLE, small: *mut HANDLE, n_icons: UINT) -> UINT;
 }
 
@@ -4932,12 +4942,38 @@ fn bring_to_front_with_focus(tray_hwnd: HWND, target: HWND, target_pid: DWORD) {
     }
 }
 
+#[inline]
+fn is_tray_rect_visible(hr: HRESULT, rc: &RECT) -> bool {
+    // S_OK (0) with a non-empty rect means the icon is visible on the taskbar or overflow (`^`).
+    // S_FALSE (1) with (0,0,0,0) means it is hidden via NIS_HIDDEN; E_FAIL means not registered.
+    hr == 0 && rc.right > rc.left && rc.bottom > rc.top
+}
+
+fn is_original_kakao_tray_visible(qt_tray_hwnd: HWND) -> bool {
+    if qt_tray_hwnd.is_null() {
+        return false;
+    }
+    for uid in [0u32, 1u32] {
+        let mut nii: NOTIFYICONIDENTIFIER = unsafe { std::mem::zeroed() };
+        nii.cb_size = std::mem::size_of::<NOTIFYICONIDENTIFIER>() as DWORD;
+        nii.hwnd = qt_tray_hwnd;
+        nii.u_id = uid;
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let hr = unsafe { Shell_NotifyIconGetRect(&nii, &mut rc) };
+        if is_tray_rect_visible(hr, &rc) {
+            return true;
+        }
+    }
+    false
+}
+
 // Hide or restore KakaoTalk's own Qt6 system tray icon completely (from both taskbar & overflow `^`)
 // via Win32 NIF_STATE + NIS_HIDDEN (preserves Qt6's tray message HWND so native 0x8065 wake keeps working!).
 fn set_original_kakao_tray_hidden(qt_tray_hwnd: HWND, hide: bool) -> bool {
     if qt_tray_hwnd.is_null() {
         return false;
     }
+    let mut any_ok = false;
     for uid in [0u32, 1u32] {
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cb_size = std::mem::size_of::<NOTIFYICONDATAW>() as DWORD;
@@ -4947,10 +4983,10 @@ fn set_original_kakao_tray_hidden(qt_tray_hwnd: HWND, hide: bool) -> bool {
         nid.dw_state = if hide { NIS_HIDDEN } else { 0 };
         nid.dw_state_mask = NIS_HIDDEN;
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) } != 0 {
-            return true;
+            any_ok = true;
         }
     }
-    false
+    any_ok
 }
 
 // Wake KakaoTalk's main QWindow with 0ms sleep!
@@ -6038,6 +6074,8 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
     let mut suppress_flash = cfg.suppress_taskbar_flash;
     let mut hide_orig_tray = cfg.hide_original_tray && cfg.tray_icon_enabled;
     let mut hidden_orig_tray_hwnd: HWND = ptr::null_mut();
+    let mut last_orig_tray_hide_at = Instant::now() - Duration::from_secs(60);
+    let mut last_orig_tray_rehide_log = Instant::now() - Duration::from_secs(120);
     let mut cover_enabled = cfg.cover_bottom_banner;
     let mut crop_mode = cfg.cover_mode.eq_ignore_ascii_case("crop");
     let mut silent_send_default = cfg.silent_send_default;
@@ -6289,6 +6327,9 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                             if let Some(qt_tray) = scan.qt_tray_hwnd {
                                 if set_original_kakao_tray_hidden(qt_tray, hide_orig_tray) {
                                     hidden_orig_tray_hwnd = if hide_orig_tray { qt_tray } else { ptr::null_mut() };
+                                    if hide_orig_tray {
+                                        last_orig_tray_hide_at = Instant::now();
+                                    }
                                 }
                             }
                         }
@@ -6579,13 +6620,25 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
             ss.set_owner_hwnd(scan.main_hwnd().unwrap_or(ptr::null_mut()));
         }
 
-        // Hide original KakaoTalk tray icon from taskbar & overflow (`^`) once Qt6 registers it
+        // Hide original KakaoTalk tray icon from taskbar & overflow (`^`) once Qt6 registers it,
+        // AND automatically re-hide it whenever Qt6 re-adds or clears NIS_HIDDEN on the SAME HWND
+        // (e.g. post-login icon refresh, badge update, sleep/wake, or Explorer startup settle).
         if hide_orig_tray {
             if let Some(qt_tray) = scan.qt_tray_hwnd {
-                if qt_tray != hidden_orig_tray_hwnd {
+                let is_new_hwnd = qt_tray != hidden_orig_tray_hwnd;
+                let reappeared = !is_new_hwnd
+                    && last_orig_tray_hide_at.elapsed() >= Duration::from_millis(1500)
+                    && is_original_kakao_tray_visible(qt_tray);
+                if is_new_hwnd || reappeared {
                     if set_original_kakao_tray_hidden(qt_tray, true) {
                         hidden_orig_tray_hwnd = qt_tray;
-                        log_line(base_dir, &format!("Hidden original KakaoTalk tray icon (hwnd=0x{:X}, NIS_HIDDEN)", qt_tray as usize));
+                        last_orig_tray_hide_at = Instant::now();
+                        if is_new_hwnd {
+                            log_line(base_dir, &format!("Hidden original KakaoTalk tray icon (hwnd=0x{:X}, NIS_HIDDEN)", qt_tray as usize));
+                        } else if last_orig_tray_rehide_log.elapsed() >= Duration::from_secs(60) {
+                            last_orig_tray_rehide_log = Instant::now();
+                            log_line(base_dir, &format!("Re-hidden original KakaoTalk tray icon after Qt6/Explorer reset (hwnd=0x{:X}, NIS_HIDDEN)", qt_tray as usize));
+                        }
                     }
                 }
             }
@@ -7168,5 +7221,16 @@ mod tests {
         for &h in &cands {
             assert_ne!(hwnd_pid(h), self_pid);
         }
+    }
+
+    #[test]
+    fn test_is_tray_rect_visible() {
+        let vis_rc = RECT { left: 3388, top: 2165, right: 3444, bottom: 2235 };
+        let empty_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        assert!(is_tray_rect_visible(0, &vis_rc));       // S_OK + non-empty rect -> visible
+        assert!(!is_tray_rect_visible(1, &empty_rc));    // S_FALSE + empty rect -> NIS_HIDDEN
+        assert!(!is_tray_rect_visible(1, &vis_rc));      // S_FALSE -> hidden
+        assert!(!is_tray_rect_visible(0, &empty_rc));    // S_OK + empty rect -> not visible
+        assert!(!is_tray_rect_visible(-2147467259, &vis_rc)); // E_FAIL -> not registered
     }
 }
