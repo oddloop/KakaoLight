@@ -35,7 +35,7 @@ type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
 
-const VERSION_STR: &str = "2.6.3";
+const VERSION_STR: &str = "2.6.4";
 
 const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
@@ -57,6 +57,7 @@ const SW_SHOW: i32 = 5;
 const SW_SHOWMINNOACTIVE: i32 = 7;
 const SW_SHOWNA: i32 = 8;
 const SW_RESTORE: i32 = 9;
+const SW_FORCEMINIMIZE: i32 = 11;
 
 const PROCESS_POWER_THROTTLING: i32 = 4;
 const PROCESS_POWER_THROTTLING_CURRENT_VERSION: DWORD = 1;
@@ -76,6 +77,7 @@ const ERROR_ALREADY_EXISTS: DWORD = 183;
 const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 const DWMWA_TRANSITIONS_FORCEDISABLED: DWORD = 3;
 const DWMWA_EXTENDED_FRAME_BOUNDS: DWORD = 9;
+const DWMWA_CLOAKED: DWORD = 14;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: DWORD = 20;
 const DWMWA_WINDOW_CORNER_PREFERENCE: DWORD = 33;
 const DWMWA_BORDER_COLOR: DWORD = 34;
@@ -320,6 +322,20 @@ struct WINDOWPLACEMENT {
 const _: () = assert!(std::mem::size_of::<WINDOWPLACEMENT>() == 44);
 
 #[repr(C)]
+struct GUITHREADINFO {
+    cb_size: DWORD,
+    flags: DWORD,
+    hwnd_active: HWND,
+    hwnd_focus: HWND,
+    hwnd_capture: HWND,
+    hwnd_menu_owner: HWND,
+    hwnd_move_size: HWND,
+    hwnd_caret: HWND,
+    rc_caret: RECT,
+}
+const _: () = assert!(std::mem::size_of::<GUITHREADINFO>() == 72);
+
+#[repr(C)]
 struct MSG {
     hwnd: HWND,
     message: UINT,
@@ -432,6 +448,7 @@ extern "system" {
     fn CloseHandle(h: HANDLE) -> BOOL;
     fn WaitForSingleObject(h: HANDLE, ms: DWORD) -> DWORD;
     fn GetCurrentProcess() -> HANDLE;
+    fn GetCurrentProcessId() -> DWORD;
     fn GetCurrentThreadId() -> DWORD;
     fn GetTickCount64() -> u64;
     fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
@@ -500,6 +517,7 @@ extern "system" {
     fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut DWORD) -> DWORD;
     fn IsWindow(hwnd: HWND) -> BOOL;
     fn IsWindowVisible(hwnd: HWND) -> BOOL;
+    fn IsWindowEnabled(hwnd: HWND) -> BOOL;
     fn IsIconic(hwnd: HWND) -> BOOL;
     fn IsZoomed(hwnd: HWND) -> BOOL;
     fn GetWindowLongW(hwnd: HWND, index: i32) -> LONG;
@@ -516,6 +534,8 @@ extern "system" {
     fn GetClassNameW(hwnd: HWND, buf: *mut u16, max_count: i32) -> i32;
     fn GetWindowTextW(hwnd: HWND, buf: *mut u16, max_count: i32) -> i32;
     fn GetForegroundWindow() -> HWND;
+    fn GetShellWindow() -> HWND;
+    fn GetGUIThreadInfo(id_thread: DWORD, pgui: *mut GUITHREADINFO) -> BOOL;
     fn GetDC(hwnd: HWND) -> HDC;
     fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> BOOL;
@@ -5096,21 +5116,240 @@ fn uncloak_stashed_chat_fast(ch: HWND) -> bool {
     }
 }
 
+fn hwnd_pid(hwnd: HWND) -> DWORD {
+    if hwnd.is_null() {
+        return 0;
+    }
+    let mut pid: DWORD = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid); }
+    pid
+}
+
+fn is_window_dwm_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: DWORD = 0;
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut DWORD as *mut c_void,
+            std::mem::size_of::<DWORD>() as DWORD,
+        )
+    };
+    hr == 0 && cloaked != 0
+}
+
+fn is_shell_desktop_or_taskbar_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+#[inline]
+fn should_release_foreground_on_hide(
+    fg_is_kakao: bool,
+    toggle_chats: bool,
+    fg_is_main: bool,
+) -> bool {
+    fg_is_kakao && (toggle_chats || fg_is_main)
+}
+
+fn is_hwnd_active_or_focused(hwnd: HWND) -> bool {
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
+        return false;
+    }
+    unsafe {
+        if GetForegroundWindow() == hwnd {
+            return true;
+        }
+        let tid = GetWindowThreadProcessId(hwnd, ptr::null_mut());
+        if tid != 0 {
+            let mut gti: GUITHREADINFO = std::mem::zeroed();
+            gti.cb_size = std::mem::size_of::<GUITHREADINFO>() as DWORD;
+            if GetGUIThreadInfo(tid, &mut gti) != 0
+                && (gti.hwnd_active == hwnd || gti.hwnd_focus == hwnd)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn is_pid_active_or_focused(pid: DWORD, sample_hwnd: HWND) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.is_null() && hwnd_pid(fg) == pid {
+            return true;
+        }
+        if !sample_hwnd.is_null() && IsWindow(sample_hwnd) != 0 {
+            let tid = GetWindowThreadProcessId(sample_hwnd, ptr::null_mut());
+            if tid != 0 {
+                let mut gti: GUITHREADINFO = std::mem::zeroed();
+                gti.cb_size = std::mem::size_of::<GUITHREADINFO>() as DWORD;
+                if GetGUIThreadInfo(tid, &mut gti) != 0
+                    && (!gti.hwnd_active.is_null() || !gti.hwnd_focus.is_null())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+struct NextFgSearch {
+    exclude_pid: DWORD,
+    self_pid: DWORD,
+    normal: Vec<HWND>,
+    topmost: Vec<HWND>,
+}
+
+extern "system" fn enum_next_fg_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    unsafe {
+        let ctx = &mut *(lparam as *mut NextFgSearch);
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || IsWindowEnabled(hwnd) == 0 {
+            return 1;
+        }
+        let mut wpid: DWORD = 0;
+        GetWindowThreadProcessId(hwnd, &mut wpid);
+        if wpid == 0 || wpid == ctx.exclude_pid || wpid == ctx.self_pid {
+            return 1;
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as DWORD;
+        if (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0 {
+            return 1;
+        }
+        if is_window_dwm_cloaked(hwnd) {
+            return 1;
+        }
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut rc) == 0 || (rc.right - rc.left) < 50 || (rc.bottom - rc.top) < 50 {
+            return 1;
+        }
+        let cls = hwnd_class_name(hwnd);
+        if is_shell_desktop_or_taskbar_class(&cls) {
+            return 1;
+        }
+        if (ex & WS_EX_TOPMOST) != 0 {
+            if ctx.topmost.len() < 2 {
+                ctx.topmost.push(hwnd);
+            }
+        } else if ctx.normal.len() < 6 {
+            ctx.normal.push(hwnd);
+        }
+        if ctx.normal.len() >= 6 && ctx.topmost.len() >= 2 {
+            return 0;
+        }
+        1
+    }
+}
+
+fn collect_next_foreground_candidates(exclude_pid: DWORD) -> Vec<HWND> {
+    let mut ctx = NextFgSearch {
+        exclude_pid,
+        self_pid: unsafe { GetCurrentProcessId() },
+        normal: Vec::with_capacity(6),
+        topmost: Vec::with_capacity(2),
+    };
+    unsafe {
+        EnumWindows(enum_next_fg_cb, &mut ctx as *mut NextFgSearch as LPARAM);
+    }
+    let mut out = ctx.normal;
+    out.extend(ctx.topmost);
+    let shell = unsafe { GetShellWindow() };
+    if !shell.is_null() && unsafe { IsWindow(shell) != 0 } && !out.contains(&shell) {
+        out.push(shell);
+    }
+    out
+}
+
+fn try_handoff_foreground_to(target: HWND, exclude_pid: DWORD, use_attach: bool) -> bool {
+    if target.is_null() || unsafe { IsWindow(target) == 0 } {
+        return false;
+    }
+    unsafe {
+        if !use_attach {
+            return SetForegroundWindow(target) != 0 && hwnd_pid(GetForegroundWindow()) != exclude_pid;
+        }
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.is_null() { GetWindowThreadProcessId(fg, ptr::null_mut()) } else { 0 };
+        let tgt_tid = GetWindowThreadProcessId(target, ptr::null_mut());
+        let att_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let att_tgt = tgt_tid != 0 && tgt_tid != cur_tid && tgt_tid != fg_tid && AttachThreadInput(cur_tid, tgt_tid, 1) != 0;
+        let ok = SetForegroundWindow(target) != 0;
+        if att_tgt {
+            AttachThreadInput(cur_tid, tgt_tid, 0);
+        }
+        if att_fg {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+        ok && hwnd_pid(GetForegroundWindow()) != exclude_pid
+    }
+}
+
+// Explicitly hand OS foreground away from KakaoTalk (e.g. on global hotkey hide where WM_HOTKEY
+// does not deactivate the foreground 1:1 chat window). Guarantees WM_ACTIVATE(WA_INACTIVE) +
+// WM_ACTIVATEAPP(FALSE) + WM_KILLFOCUS reach Qt6 so hidden chats never stay focused/active
+// (which would otherwise suppress toast notifications and mark incoming messages read!).
+fn release_kakao_foreground(pid: DWORD, force_handoff: bool) -> bool {
+    if !force_handoff && hwnd_pid(unsafe { GetForegroundWindow() }) != pid {
+        return true;
+    }
+    let candidates = collect_next_foreground_candidates(pid);
+    for &cand in &candidates {
+        if try_handoff_foreground_to(cand, pid, false) {
+            return true;
+        }
+    }
+    for &cand in &candidates {
+        if try_handoff_foreground_to(cand, pid, true) {
+            return true;
+        }
+    }
+    hwnd_pid(unsafe { GetForegroundWindow() }) != pid
+}
+
+fn wait_until_iconic_and_inactive(hwnd: HWND, max_ms: u64) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(max_ms) {
+        unsafe {
+            if IsWindow(hwnd) == 0 || (IsIconic(hwnd) != 0 && GetForegroundWindow() != hwnd) {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 // Background phase of hiding a chat window AFTER its 0x0 curtain has already hidden all pixels:
-//   2. Add WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT -> hidden from Alt+Tab & click-through
-//   3. SW_SHOWMINNOACTIVE -> WS_VISIBLE stays 1, WS_MINIMIZE becomes 1 (Qt::WindowMinimized)
-//   4. Move ptMinPosition offscreen (-32000,-32000) while preserving rcNormalPosition & maximized flag
-fn finalize_stashed_chat_after_curtain(ch: HWND) {
+//   2. Minimize (SW_FORCEMINIMIZE if still foreground/active so Windows delivers WM_KILLFOCUS +
+//      WM_ACTIVATE(WA_INACTIVE), else SW_SHOWMINNOACTIVE) while keeping WS_VISIBLE=1
+//   3. Add WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT -> hidden from Alt+Tab & click-through
+//   4. Move ptMinPosition offscreen (-32000,-32000) with show_cmd=SW_SHOWMINNOACTIVE (NEVER
+//      SW_SHOWMINIMIZED, which would re-activate the hidden chat!) while preserving rcNormalPosition
+//      and WPF_RESTORETOMAXIMIZED.
+fn finalize_stashed_chat_after_curtain(ch: HWND, force_deactivate: bool) {
     if ch.is_null() || unsafe { IsWindow(ch) == 0 } {
         return;
     }
     unsafe {
         let ex = GetWindowLongW(ch, GWL_EXSTYLE) as DWORD;
-        SetWindowLongW(ch, GWL_EXSTYLE, ((ex | STASHED_CHAT_EX_MASK) & !WS_EX_APPWINDOW) as LONG);
-        ShowWindow(ch, SW_SHOWMINNOACTIVE);
+        if force_deactivate {
+            ShowWindow(ch, SW_FORCEMINIMIZE);
+            wait_until_iconic_and_inactive(ch, 60);
+            SetWindowLongW(ch, GWL_EXSTYLE, ((ex | STASHED_CHAT_EX_MASK) & !WS_EX_APPWINDOW) as LONG);
+        } else {
+            SetWindowLongW(ch, GWL_EXSTYLE, ((ex | STASHED_CHAT_EX_MASK) & !WS_EX_APPWINDOW) as LONG);
+            ShowWindow(ch, SW_SHOWMINNOACTIVE);
+        }
         let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
         wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as UINT;
         if GetWindowPlacement(ch, &mut wp) != 0 {
+            // GetWindowPlacement returns SW_SHOWMINIMIZED (2) for minimized windows; passing
+            // SW_SHOWMINIMIZED back into SetWindowPlacement re-activates the stashed chat!
+            wp.show_cmd = SW_SHOWMINNOACTIVE as UINT;
             wp.flags |= WPF_SETMINPOSITION;
             wp.pt_min_position = POINT { x: -32000, y: -32000 };
             SetWindowPlacement(ch, &wp);
@@ -5131,7 +5370,7 @@ fn finalize_stashed_chat_after_curtain(ch: HWND) {
 // QWindowsWindow::setWindowStates -> IsWindowVisible() check, making stashed chatrooms
 // un-wakeable when clicking a bottom-right notification toast or chat-list item!):
 //   1. Set 0x0 empty window region first -> instant hide with zero minimize animation
-//   2-4. finalize_stashed_chat_after_curtain (ExStyle + SW_SHOWMINNOACTIVE + offscreen min pos)
+//   2-4. finalize_stashed_chat_after_curtain (deactivate if active + ExStyle + offscreen min pos)
 //   5. ITaskbarList::DeleteTab -> cleanly hidden from Windows Taskbar without SW_HIDE!
 // When user later clicks a toast notification, Qt6 sees IsWindowVisible()==TRUE && WindowMinimized,
 // natively calls ShowWindow(SW_RESTORE), firing EVENT_SYSTEM_MINIMIZEEND -> instant auto-uncloak!
@@ -5140,7 +5379,7 @@ fn hide_chat_window_qt_safe(ch: HWND) {
         return;
     }
     apply_empty_curtain(ch);
-    finalize_stashed_chat_after_curtain(ch);
+    finalize_stashed_chat_after_curtain(ch, is_hwnd_active_or_focused(ch));
     taskbar_set_tab(ch, false);
 }
 
@@ -5492,6 +5731,11 @@ fn toggle_kakao_windows(
             *main_was_front = true;
         }
 
+        let fg_before = unsafe { GetForegroundWindow() };
+        let fg_is_kakao = !fg_before.is_null() && hwnd_pid(fg_before) == pid;
+        let should_release_fg =
+            should_release_foreground_on_hide(fg_is_kakao, toggle_chats, Some(fg_before) == main_h);
+
         let main_vis = main_h.map(|mh| unsafe { IsWindowVisible(mh) != 0 }).unwrap_or(false);
         if main_vis {
             if let Some(ref ct) = cover_thread {
@@ -5500,14 +5744,39 @@ fn toggle_kakao_windows(
         }
 
         if toggle_chats && !visible_chats.is_empty() {
-            // Phase 1 (simultaneous 1-frame vanish): queue main hide async + clip all chats to 0x0 immediately!
-            if main_vis {
+            // Phase 1 (simultaneous 1-frame vanish): clip all chats to 0x0 immediately!
+            for &ch in &visible_chats {
+                apply_empty_curtain(ch);
+            }
+
+            let main_was_fg = Some(fg_before) == main_h;
+            if main_vis && !main_was_fg {
                 if let Some(mh) = main_h {
                     unsafe { ShowWindowAsync(mh, SW_HIDE); }
                 }
             }
-            for &ch in &visible_chats {
-                apply_empty_curtain(ch);
+
+            // Explicitly release OS foreground + Qt6 focus away from KakaoTalk BEFORE hiding a
+            // foreground main window or minimizing chats so:
+            //   1) The active 1:1 chat receives WM_ACTIVATE(WA_INACTIVE) + WM_KILLFOCUS immediately
+            //      (so incoming messages never get auto-read with suppressed notifications!), AND
+            //   2) Hiding main / minimizing the active chat never bounces focus onto another open
+            //      background chat window (which could mark unread messages in that room as read!).
+            let mut fg_released = !should_release_fg;
+            if should_release_fg {
+                fg_released = release_kakao_foreground(pid, false);
+            }
+
+            if main_vis && main_was_fg && fg_released {
+                if let Some(mh) = main_h {
+                    unsafe { ShowWindowAsync(mh, SW_HIDE); }
+                }
+            } else if main_vis && !main_was_fg && !fg_released {
+                // Ensure main is synchronously hidden before fallback SW_FORCEMINIMIZE on a chat
+                // so Windows cannot bounce activation onto main.
+                if let Some(mh) = main_h {
+                    unsafe { ShowWindow(mh, SW_HIDE); }
+                }
             }
 
             // Phase 2 (0-pixel background finalize): minimize + stash metadata while completely invisible.
@@ -5518,22 +5787,55 @@ fn toggle_kakao_windows(
                 if !new_stashed.contains(&ch) {
                     new_stashed.push(ch);
                 }
-                finalize_stashed_chat_after_curtain(ch);
             }
             for &old in stashed_chats.iter() {
                 if !new_stashed.contains(&old) {
                     new_stashed.push(old);
                 }
             }
+
+            // Finalize non-foreground chats FIRST so any fallback SW_FORCEMINIMIZE on the
+            // previously-foreground chat can never activate another open chat window.
+            for &ch in &visible_chats {
+                if ch != fg_before {
+                    let ch_is_fg = unsafe { GetForegroundWindow() == ch };
+                    finalize_stashed_chat_after_curtain(ch, ch_is_fg);
+                }
+            }
+            for &ch in &visible_chats {
+                if ch == fg_before {
+                    let still_kakao_fg = hwnd_pid(unsafe { GetForegroundWindow() }) == pid;
+                    finalize_stashed_chat_after_curtain(ch, still_kakao_fg);
+                }
+            }
+
+            // Deferred hide for foreground main when initial foreground handoff didn't take:
+            // all chats are already stashed, so hiding main can never activate a chat window.
+            if main_vis && main_was_fg && !fg_released {
+                if let Some(mh) = main_h {
+                    let _ = release_kakao_foreground(pid, false);
+                    unsafe { ShowWindow(mh, SW_HIDE); }
+                }
+            }
+
             *stashed_chats = new_stashed;
             save_stashed_chats(base_dir, pid, stashed_chats);
 
             // Phase 3: Remove all stashed chat taskbar tabs in a single batched COM call!
             taskbar_set_tabs(&visible_chats, false);
         } else if main_vis {
+            if should_release_fg {
+                let _ = release_kakao_foreground(pid, false);
+            }
             if let Some(mh) = main_h {
                 unsafe { ShowWindow(mh, SW_HIDE); }
             }
+        }
+
+        // Final safety net: after synchronous cross-process ShowWindow barriers have drained Qt6's
+        // message queue, verify neither OS foreground nor KakaoTalk's UI thread still holds focus.
+        if should_release_fg && is_pid_active_or_focused(pid, fg_before) {
+            let _ = release_kakao_foreground(pid, true);
         }
 
         if let Some(ref ct) = cover_thread {
@@ -6823,6 +7125,48 @@ fn main() {
         }
         Err(e) => {
             log_line(&base_dir, &format!("Failed to launch KakaoTalkUI: {}", e));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_release_foreground_on_hide() {
+        // Non-Kakao foreground (e.g. tray click activated Shell_TrayWnd or another app) -> never steal
+        assert!(!should_release_foreground_on_hide(false, true, false));
+        assert!(!should_release_foreground_on_hide(false, true, true));
+        assert!(!should_release_foreground_on_hide(false, false, true));
+
+        // Hotkey hide with toggle_chats=true: both 1:1 chat foreground & main foreground release focus
+        assert!(should_release_foreground_on_hide(true, true, false));
+        assert!(should_release_foreground_on_hide(true, true, true));
+
+        // Hotkey hide with toggle_chats=false: release if main is foreground, keep if chat stays open
+        assert!(should_release_foreground_on_hide(true, false, true));
+        assert!(!should_release_foreground_on_hide(true, false, false));
+    }
+
+    #[test]
+    fn test_shell_desktop_or_taskbar_class_filter() {
+        assert!(is_shell_desktop_or_taskbar_class("Progman"));
+        assert!(is_shell_desktop_or_taskbar_class("WorkerW"));
+        assert!(is_shell_desktop_or_taskbar_class("Shell_TrayWnd"));
+        assert!(is_shell_desktop_or_taskbar_class("Shell_SecondaryTrayWnd"));
+        assert!(!is_shell_desktop_or_taskbar_class("Chrome_WidgetWin_1"));
+        assert!(!is_shell_desktop_or_taskbar_class("CabinetWClass"));
+        assert!(!is_shell_desktop_or_taskbar_class("Qt6103QWindowIcon"));
+    }
+
+    #[test]
+    fn test_collect_next_foreground_candidates_excludes_self_and_returns_shell_fallback() {
+        let self_pid = unsafe { GetCurrentProcessId() };
+        let cands = collect_next_foreground_candidates(0);
+        assert!(!cands.is_empty(), "Expected at least GetShellWindow() fallback candidate");
+        for &h in &cands {
+            assert_ne!(hwnd_pid(h), self_pid);
         }
     }
 }
