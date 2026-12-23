@@ -35,7 +35,7 @@ type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
 
-const VERSION_STR: &str = "2.6.5";
+const VERSION_STR: &str = "2.6.6";
 
 const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
@@ -75,6 +75,9 @@ const REG_NOTIFY_CHANGE_LAST_SET: DWORD = 0x0000_0004;
 const ERROR_ALREADY_EXISTS: DWORD = 183;
 
 const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+const DWMWA_NCRENDERING_POLICY: DWORD = 2;
+const DWMNCRP_USEWINDOWSTYLE: i32 = 0;
+const DWMNCRP_DISABLED: i32 = 1;
 const DWMWA_TRANSITIONS_FORCEDISABLED: DWORD = 3;
 const DWMWA_EXTENDED_FRAME_BOUNDS: DWORD = 9;
 const DWMWA_CLOAKED: DWORD = 14;
@@ -91,21 +94,19 @@ const GWL_EXSTYLE: i32 = -20;
 
 const WS_POPUP: DWORD = 0x8000_0000;
 const WS_CHILD: DWORD = 0x4000_0000;
-const WS_MINIMIZE: DWORD = 0x2000_0000;
-const WS_VISIBLE: DWORD = 0x1000_0000;
 const WS_CLIPSIBLINGS: DWORD = 0x0400_0000;
-const WS_MAXIMIZE: DWORD = 0x0100_0000;
 const WS_CAPTION: DWORD = 0x00C0_0000;
 const WS_SYSMENU: DWORD = 0x0008_0000;
 const WS_THICKFRAME: DWORD = 0x0004_0000;
 const WS_BORDER: DWORD = 0x0080_0000;
 const DWM_FRAME_WINDOW_STYLES: DWORD = WS_CAPTION | WS_THICKFRAME;
-const WINDOW_STATE_STYLES: DWORD = WS_MINIMIZE | WS_MAXIMIZE | WS_VISIBLE;
 const WS_EX_TOPMOST: DWORD = 0x0000_0008;
 const WS_EX_TRANSPARENT: DWORD = 0x0000_0020;
 const WS_EX_TOOLWINDOW: DWORD = 0x0000_0080;
 const WS_EX_APPWINDOW: DWORD = 0x0004_0000;
+const WS_EX_LAYERED: DWORD = 0x0008_0000;
 const WS_EX_NOACTIVATE: DWORD = 0x0800_0000;
+const LWA_ALPHA: DWORD = 0x0000_0002;
 const STASHED_CHAT_EX_MASK: DWORD = WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
 
 const HWND_TOP: HWND = 0 as HWND;
@@ -119,6 +120,7 @@ const SWP_NOZORDER: UINT = 0x0004;
 const SWP_NOACTIVATE: UINT = 0x0010;
 const SWP_FRAMECHANGED: UINT = 0x0020;
 const SWP_SHOWWINDOW: UINT = 0x0040;
+const SWP_NOOWNERZORDER: UINT = 0x0200;
 const WPF_SETMINPOSITION: UINT = 0x0001;
 const WPF_RESTORETOMAXIMIZED: UINT = 0x0002;
 
@@ -129,6 +131,7 @@ const WM_PAINT: UINT = 0x000F;
 const WM_CLOSE: UINT = 0x0010;
 const WM_ERASEBKGND: UINT = 0x0014;
 const WM_SETTINGCHANGE: UINT = 0x001A;
+const WM_CANCELMODE: UINT = 0x001F;
 const WM_SETCURSOR: UINT = 0x0020;
 const WM_MOUSEACTIVATE: UINT = 0x0021;
 const WM_NCLBUTTONDOWN: UINT = 0x00A1;
@@ -144,15 +147,19 @@ const TIMER_ID_CROP_REFRESH: usize = 1;
 const TIMER_ID_FLASH_FOLLOWUP: usize = 2;
 const RDW_INVALIDATE: UINT = 0x0001;
 const RDW_ALLCHILDREN: UINT = 0x0080;
-const RDW_UPDATENOW: UINT = 0x0100;
 const RDW_FRAME: UINT = 0x0400;
 const SC_KEYMENU: WPARAM = 0xF100;
+const WM_MOUSEMOVE: UINT = 0x0200;
 const WM_LBUTTONDOWN: UINT = 0x0201;
 const WM_LBUTTONUP: UINT = 0x0202;
 const WM_LBUTTONDBLCLK: UINT = 0x0203;
 const WM_RBUTTONDOWN: UINT = 0x0204;
 const WM_RBUTTONUP: UINT = 0x0205;
+const WM_MOUSEWHEEL: UINT = 0x020A;
+const WM_MOUSEHWHEEL: UINT = 0x020E;
+const WM_CAPTURECHANGED: UINT = 0x0215;
 const WM_DPICHANGED: UINT = 0x02E0;
+const VK_ESCAPE: i32 = 0x1B;
 const WM_HOTKEY: UINT = 0x0312;
 const WM_APP_SYNC: UINT = 0x8001;
 const WM_APP_QUIT: UINT = 0x8002;
@@ -168,6 +175,7 @@ const MOD_WIN: UINT = 0x0008;
 const MOD_NOREPEAT: UINT = 0x4000;
 const HOTKEY_ID_TOGGLE: i32 = 1;
 const ASFW_ANY: DWORD = 0xFFFF_FFFF;
+const MA_ACTIVATE: LRESULT = 1;
 const MA_NOACTIVATE: LRESULT = 3;
 
 const NIM_ADD: DWORD = 0x0000_0000;
@@ -209,6 +217,9 @@ const MAPVK_VSC_TO_VK: UINT = 1;
 const HTCLIENT: isize = 1;
 const HTLEFT: isize = 10;
 const HTRIGHT: isize = 11;
+const HTTOP: isize = 12;
+const HTTOPLEFT: isize = 13;
+const HTTOPRIGHT: isize = 14;
 const HTBOTTOM: isize = 15;
 const HTBOTTOMLEFT: isize = 16;
 const HTBOTTOMRIGHT: isize = 17;
@@ -220,6 +231,7 @@ const IDC_SIZEWE: usize = 32644;
 const IDC_SIZENS: usize = 32645;
 
 const RGN_OR: i32 = 2;
+const RGN_DIFF: i32 = 4;
 const SRCCOPY: DWORD = 0x00CC_0020;
 const BI_RGB: DWORD = 0;
 const DIB_RGB_COLORS: UINT = 0;
@@ -287,7 +299,7 @@ const IID_ITASKBAR_LIST: GUID = GUID {
 };
 
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct RECT {
     left: LONG,
     top: LONG,
@@ -295,13 +307,15 @@ struct RECT {
     bottom: LONG,
 }
 
+// Verified against Windows 11 SDK WinUser.h FRAME_MARGIN (8 bytes, 4 x i16) for DWMWA_BORDER_MARGINS (40)
 #[repr(C)]
-struct DWM_MARGINS {
-    left: i32,
-    right: i32,
-    top: i32,
-    bottom: i32,
+struct FRAME_MARGIN {
+    left: i16,
+    right: i16,
+    top: i16,
+    bottom: i16,
 }
+const _: () = assert!(std::mem::size_of::<FRAME_MARGIN>() == 8);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -538,6 +552,8 @@ extern "system" {
     fn ScreenToClient(hwnd: HWND, pt: *mut POINT) -> BOOL;
     fn ClientToScreen(hwnd: HWND, pt: *mut POINT) -> BOOL;
     fn GetCursorPos(pt: *mut POINT) -> BOOL;
+    fn WindowFromPoint(pt: POINT) -> HWND;
+    fn SetLayeredWindowAttributes(hwnd: HWND, cr_key: DWORD, b_alpha: u8, dw_flags: DWORD) -> BOOL;
     fn SetParent(hwnd_child: HWND, hwnd_new_parent: HWND) -> HWND;
     fn GetParent(hwnd: HWND) -> HWND;
     fn GetClassNameW(hwnd: HWND, buf: *mut u16, max_count: i32) -> i32;
@@ -555,7 +571,10 @@ extern "system" {
     fn AttachThreadInput(id_attach: DWORD, id_attach_to: DWORD, f_attach: BOOL) -> BOOL;
     fn FindWindowW(class_name: *const u16, window_name: *const u16) -> HWND;
     fn AllowSetForegroundWindow(dw_process_id: DWORD) -> BOOL;
+    fn SetCapture(hwnd: HWND) -> HWND;
+    fn GetCapture() -> HWND;
     fn ReleaseCapture() -> BOOL;
+    fn GetAsyncKeyState(vkey: i32) -> i16;
     fn GetSystemMetrics(n_index: i32) -> i32;
     fn LoadImageW(hinst: HINSTANCE, name: *const u16, img_type: UINT, cx: i32, cy: i32, load: UINT) -> HANDLE;
     fn LoadIconW(hinst: HINSTANCE, icon_name: *const u16) -> HANDLE;
@@ -792,7 +811,8 @@ struct Config {
     mimalloc_abandoned_reclaim_on_free: bool,
     // Banner cover v2.1
     cover_bottom_banner: bool,
-    cover_mode: String, // "child" (WS_CHILD locked to parent) | "popup" (owned WS_POPUP)
+    cover_mode: String, // "crop" | "child" | "popup"
+    crop_ghost_resize: bool, // Ghost outline resize on crop grip (0 resize flicker!)
     banner_height_dip: u32,
     sidebar_width_dip: u32,
     exclude_from_capture: bool,
@@ -843,6 +863,7 @@ impl Default for Config {
             mimalloc_abandoned_reclaim_on_free: true,
             cover_bottom_banner: false,
             cover_mode: "crop".to_string(),
+            crop_ghost_resize: true,
             banner_height_dip: 100,
             sidebar_width_dip: 68,
             exclude_from_capture: false,
@@ -914,6 +935,7 @@ fn load_config(base_dir: &Path) -> Config {
         if let Some(v) = m.get("mimalloc_abandoned_reclaim_on_free") { cfg.mimalloc_abandoned_reclaim_on_free = v == "true"; }
         if let Some(v) = m.get("cover_bottom_banner") { cfg.cover_bottom_banner = v == "true"; }
         if let Some(v) = m.get("cover_mode") { cfg.cover_mode = v.clone(); }
+        if let Some(v) = m.get("crop_ghost_resize") { cfg.crop_ghost_resize = v == "true"; }
         if let Some(v) = m.get("banner_height_dip").and_then(|x| x.parse().ok()) { cfg.banner_height_dip = v; }
         if let Some(v) = m.get("sidebar_width_dip").and_then(|x| x.parse().ok()) { cfg.sidebar_width_dip = v; }
         if let Some(v) = m.get("exclude_from_capture") { cfg.exclude_from_capture = v == "true"; }
@@ -1859,14 +1881,17 @@ struct CoverShared {
     exclude_from_capture: bool,
     prefer_child: bool,
     block_webview2: bool,
+    crop_ghost_resize: bool,
     enabled: AtomicBool,
     crop_mode: AtomicBool,
     main_curtain_active: AtomicBool,
     crop_active: AtomicBool,
-    crop_w: AtomicI32,
-    crop_visible_h: AtomicI32,
+    crop_rgn_left: AtomicI32,
+    crop_rgn_top: AtomicI32,
+    crop_rgn_right: AtomicI32,
+    crop_rgn_bottom: AtomicI32,
     crop_corner_d: AtomicI32,
-    crop_border_mode: AtomicI32, // 1=dwm_margins, 2=border_none, 3=style_stripped
+    crop_border_mode: AtomicI32, // 1=dwm_margins, 2=ncrp_disabled
     crop_ad_collapsed: AtomicBool,
     suppress_initial_show: AtomicBool,
     solo_chat_on_notify: AtomicBool,
@@ -1896,6 +1921,7 @@ struct CoverUiState {
     cover_hwnd: HWND,
     ctrl_hwnd: HWND,
     is_child: bool,
+    cover_is_grip: bool,
     visible: bool,
     dark_mode: bool,
     topmost: bool,
@@ -1906,8 +1932,10 @@ struct CoverUiState {
     last_client_h: i32,
     last_dpi: UINT,
     last_rect: RECT,
+    grip_in: RECT,
     in_sync: bool,
     sync_pending: bool,
+    in_movesize: bool,
     main_was_hidden: bool,
     main_auto_shown_ms: u64,
     last_chat_shown_ms: u64,
@@ -1915,18 +1943,17 @@ struct CoverUiState {
     suppress_main_until_ms: u64,
     // Main-window bottom ad crop mode state
     crop_active: bool,
-    crop_style_changed: bool,
-    crop_orig_style: DWORD,
-    crop_border_mode: u8, // 0=unknown, 1=dwm_margins(40), 2=border_none(34), 3=style_strip
+    crop_border_mode: u8, // 0=unknown, 1=dwm_margins(40), 2=ncrp_disabled(2)
     crop_ad_hwnd: HWND,
     crop_measured_ad_h: i32,
     crop_measured_in_client_pad: i32,
     crop_measured_dpi: UINT,
     crop_applied_w: i32,
     crop_applied_h: i32,
-    crop_applied_crop_h: i32,
+    crop_applied_rgn: RECT,
     crop_applied_dpi: UINT,
     crop_applied_zoomed: bool,
+    crop_recheck_count: u8,
     crop_last_ad_scan_ms: u64,
 }
 
@@ -1937,6 +1964,7 @@ impl Default for CoverUiState {
             cover_hwnd: ptr::null_mut(),
             ctrl_hwnd: ptr::null_mut(),
             is_child: false,
+            cover_is_grip: false,
             visible: false,
             dark_mode: true,
             topmost: false,
@@ -1947,16 +1975,16 @@ impl Default for CoverUiState {
             last_client_h: 0,
             last_dpi: 0,
             last_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            grip_in: RECT { left: 0, top: 0, right: 0, bottom: 0 },
             in_sync: false,
             sync_pending: false,
+            in_movesize: false,
             main_was_hidden: true,
             main_auto_shown_ms: 0,
             last_chat_shown_ms: 0,
             last_chat_hwnd: ptr::null_mut(),
             suppress_main_until_ms: 0,
             crop_active: false,
-            crop_style_changed: false,
-            crop_orig_style: 0,
             crop_border_mode: 0,
             crop_ad_hwnd: ptr::null_mut(),
             crop_measured_ad_h: 0,
@@ -1964,10 +1992,55 @@ impl Default for CoverUiState {
             crop_measured_dpi: 0,
             crop_applied_w: 0,
             crop_applied_h: 0,
-            crop_applied_crop_h: 0,
+            crop_applied_rgn: RECT { left: 0, top: 0, right: 0, bottom: 0 },
             crop_applied_dpi: 0,
             crop_applied_zoomed: false,
+            crop_recheck_count: 0,
             crop_last_ad_scan_ms: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GhostResizeState {
+    ghost_hwnd: HWND,
+    active: bool,
+    committing: bool,
+    ht: isize,
+    start_pt: POINT,
+    start_vis: RECT,
+    last_vis: RECT,
+    last_win: RECT,
+    nc_left: i32,
+    nc_top: i32,
+    nc_right: i32,
+    extra_bottom: i32,
+    min_vis_w: i32,
+    min_vis_h: i32,
+    corner_d: i32,
+    border_px: i32,
+}
+
+impl Default for GhostResizeState {
+    fn default() -> Self {
+        let z = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        Self {
+            ghost_hwnd: ptr::null_mut(),
+            active: false,
+            committing: false,
+            ht: HTCLIENT,
+            start_pt: POINT { x: 0, y: 0 },
+            start_vis: z,
+            last_vis: z,
+            last_win: z,
+            nc_left: 0,
+            nc_top: 0,
+            nc_right: 0,
+            extra_bottom: 0,
+            min_vis_w: 360,
+            min_vis_h: 480,
+            corner_d: 16,
+            border_px: 2,
         }
     }
 }
@@ -1975,6 +2048,7 @@ impl Default for CoverUiState {
 thread_local! {
     static COVER_UI: Cell<CoverUiState> = Cell::new(CoverUiState::default());
     static COVER_SHARED_PTR: Cell<*const CoverShared> = Cell::new(ptr::null());
+    static GHOST_RESIZE: Cell<GhostResizeState> = Cell::new(GhostResizeState::default());
 }
 
 fn cover_shared_ref<'a>() -> Option<&'a CoverShared> {
@@ -2005,6 +2079,8 @@ fn rgb_l1_dist_bgra(c1: u32, c2: u32) -> i32 {
 
 // Single-BitBlt sidebar distinction probe (runs on watcher thread ONLY!).
 // Lock Mode / QR / Login screens have NO 68 DIP left sidebar -> uniform color across sidebar boundary.
+// Uses actual client-rect screen coordinates (immune to DWMNCRP_DISABLED frame-bound differences)
+// and WindowFromPoint occlusion filtering so overlapping popups/off-screen edges never trigger false clears!
 fn probe_foreground_has_sidebar(owner: HWND, banner_dip: u32, sidebar_dip: u32) -> Option<bool> {
     unsafe {
         if owner.is_null() || IsWindow(owner) == 0 || IsWindowVisible(owner) == 0 || IsIconic(owner) != 0 {
@@ -2013,36 +2089,39 @@ fn probe_foreground_has_sidebar(owner: HWND, banner_dip: u32, sidebar_dip: u32) 
         if GetForegroundWindow() != owner {
             return None;
         }
-        let mut frame = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        let ok = DwmGetWindowAttribute(
-            owner,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut frame as *mut RECT as *mut c_void,
-            std::mem::size_of::<RECT>() as DWORD,
-        ) == 0;
-        if !ok && GetWindowRect(owner, &mut frame) == 0 {
+        let mut crc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetClientRect(owner, &mut crc) == 0 || crc.right < 100 || crc.bottom < 200 {
+            return None;
+        }
+        let mut pt0 = POINT { x: 0, y: 0 };
+        let mut pt1 = POINT { x: crc.right, y: crc.bottom };
+        if ClientToScreen(owner, &mut pt0) == 0 || ClientToScreen(owner, &mut pt1) == 0 {
             return None;
         }
         let dpi = GetDpiForWindow(owner);
         let scale = if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 };
-        let zoomed = IsZoomed(owner) != 0;
-        let border = if zoomed { 0 } else { (scale * 1.15).round() as i32 };
-        let sep_h = (scale * 1.15).round() as i32;
+        let sep_h = (scale * 1.5).round().max(1.0) as i32;
         let banner_h = (banner_dip as f64 * scale).round() as i32 + sep_h;
         let side_px = (sidebar_dip as f64 * scale).round() as i32;
-        let target_top = frame.bottom - border - banner_h;
+        let target_top = pt1.y - banner_h;
 
-        let x_side = frame.left + (5.0 * scale).round() as i32;
-        let x_main = frame.left + side_px + (6.0 * scale).round() as i32;
+        // Sample pure background margins on both sides of the 68 DIP sidebar seam (avoids icons & avatars)
+        let x_side = pt0.x + (4.0 * scale).round().max(2.0) as i32;
+        let x_main = pt0.x + side_px + (2.0 * scale).round().max(2.0) as i32;
         let raw_ys = [
-            frame.top + (60.0 * scale).round() as i32,
-            frame.top + (200.0 * scale).round() as i32,
-            target_top - (16.0 * scale).round() as i32,
+            pt0.y + (50.0 * scale).round() as i32,
+            pt0.y + (140.0 * scale).round() as i32,
+            pt0.y + (240.0 * scale).round() as i32,
+            target_top - (20.0 * scale).round() as i32,
         ];
-        let mut ys = [0i32; 3];
+        let is_owner_hit = |x: i32, y: i32| -> bool {
+            let hit = WindowFromPoint(POINT { x, y });
+            !hit.is_null() && (hit == owner || GetParent(hit) == owner)
+        };
+        let mut ys = [0i32; 4];
         let mut y_count = 0usize;
         for &y in &raw_ys {
-            if y > frame.top + 24 && y < target_top - 4 {
+            if y > pt0.y + 24 && y < target_top - 6 && is_owner_hit(x_side, y) && is_owner_hit(x_main, y) {
                 ys[y_count] = y;
                 y_count += 1;
             }
@@ -2121,8 +2200,55 @@ fn probe_foreground_has_sidebar(owner: HWND, banner_dip: u32, sidebar_dip: u32) 
     }
 }
 
+fn hit_test_grip_point_in(px: i32, py: i32, w: i32, h: i32, inner: RECT, scale: f64) -> isize {
+    if w <= 0 || h <= 0 {
+        return HTCLIENT;
+    }
+    let corner = (14.0 * scale).round().max(10.0) as i32;
+    let c_l = inner.left + corner;
+    let c_r = inner.right - corner;
+    let c_t = inner.top + corner;
+    let c_b = inner.bottom - corner;
+
+    if py >= inner.bottom {
+        if px <= c_l {
+            HTBOTTOMLEFT
+        } else if px >= c_r {
+            HTBOTTOMRIGHT
+        } else {
+            HTBOTTOM
+        }
+    } else if py < inner.top {
+        if px <= c_l {
+            HTTOPLEFT
+        } else if px >= c_r {
+            HTTOPRIGHT
+        } else {
+            HTTOP
+        }
+    } else if px < inner.left {
+        if py <= c_t {
+            HTTOPLEFT
+        } else if py >= c_b {
+            HTBOTTOMLEFT
+        } else {
+            HTLEFT
+        }
+    } else if px >= inner.right {
+        if py <= c_t {
+            HTTOPRIGHT
+        } else if py >= c_b {
+            HTBOTTOMRIGHT
+        } else {
+            HTRIGHT
+        }
+    } else {
+        HTCLIENT
+    }
+}
+
 fn hit_test_cover_resize_edge(hwnd: HWND, st: CoverUiState) -> isize {
-    if !st.is_child || st.zoomed {
+    if (!st.is_child && !st.cover_is_grip) || st.zoomed {
         return HTCLIENT;
     }
     unsafe {
@@ -2137,6 +2263,9 @@ fn hit_test_cover_resize_edge(hwnd: HWND, st: CoverUiState) -> isize {
         let w = rc.right;
         let h = rc.bottom;
         let scale = (st.scale_x1000 as f64) / 1000.0;
+        if st.cover_is_grip {
+            return hit_test_grip_point_in(pt.x, pt.y, w, h, st.grip_in, scale);
+        }
         let edge = (5.0 * scale).round().max(4.0) as i32;
         let corner = (12.0 * scale).round().max(8.0) as i32;
         if pt.y >= h - edge {
@@ -2180,11 +2309,16 @@ fn apply_bottom_rounded_rgn(hwnd: HWND, w: i32, h: i32, radius_px: i32, zoomed: 
 // ============================================================================
 // Qt6 Main-Window Bottom Ad Crop Engine (cover_mode = "crop")
 // - Finds & collapses WebView2 ad container (child OR owned Qt6 popup, MOMENT/AdFit)
-// - Crops bottom ad slot cleanly off the main HWND via CreateRoundRectRgn
-// - Tries DWMWA_BORDER_MARGINS (40) first, falls back to stripping WS_CAPTION|WS_THICKFRAME
-//   + DWMWCP_DONOTROUND while preserving WS_MINIMIZE|WS_MAXIMIZE|WS_VISIBLE
-// - Works identically when WebView2 is blocked (banner_height_dip fallback)
-// - Zero-conflict handoff with atomic 0-pixel curtain multi-window restore!
+// - NEVER strips WS_CAPTION|WS_THICKFRAME (preserves 100% native titlebar move,
+//   resize borders, Qt6 DXGI SwapChain alignment, Aero Snap, and maximize!)
+// - Tries DWMWA_BORDER_MARGINS (40) first, otherwise uses DWMWA_NCRENDERING_POLICY
+//   (DWMNCRP_DISABLED) + client-aligned CreateRoundRectRgn (zero white top bar,
+//   zero floating bottom border, zero ghost shadow, zero bottom white ad leak!)
+// - Attaches a 100%-transparent hollow-frame owned WS_POPUP|WS_EX_LAYERED resize grip
+//   (alpha=1, center + top-right buttons carved out via RGN_DIFF) covering both the outer
+//   WS_THICKFRAME border and inner edge so all 8 resize edges & corners work with 0 flicker!
+// - Fast-path GetWindowRgnBox verification + debounce recheck + watcher self-heal
+//   guarantee Qt6 resize/show region resets never leave the bottom white banner exposed.
 // ============================================================================
 fn scale_dpi_i32(val: i32, from_dpi: UINT, to_dpi: UINT) -> i32 {
     if val <= 0 || from_dpi == 0 || to_dpi == 0 || from_dpi == to_dpi {
@@ -2209,18 +2343,24 @@ fn is_qt6_window_icon_class(cls: &str) -> bool {
     cls.starts_with("Qt6") && cls.ends_with("QWindowIcon")
 }
 
-fn set_dwm_border_margins(hwnd: HWND, bottom_crop: i32) -> bool {
-    let margins = if bottom_crop > 0 {
-        DWM_MARGINS { left: 1, right: 1, top: 1, bottom: bottom_crop + 1 }
+fn set_dwm_border_margins(hwnd: HWND, left: i32, right: i32, top: i32, bottom: i32) -> bool {
+    let clamp16 = |v: i32| v.clamp(0, i16::MAX as i32) as i16;
+    let margins = if left > 0 && right > 0 && top > 0 && bottom > 0 {
+        FRAME_MARGIN {
+            left: clamp16(left),
+            right: clamp16(right),
+            top: clamp16(top),
+            bottom: clamp16(bottom),
+        }
     } else {
-        DWM_MARGINS { left: 0, right: 0, top: 0, bottom: 0 }
+        FRAME_MARGIN { left: 0, right: 0, top: 0, bottom: 0 }
     };
     unsafe {
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_MARGINS,
-            &margins as *const DWM_MARGINS as *const c_void,
-            std::mem::size_of::<DWM_MARGINS>() as DWORD,
+            &margins as *const FRAME_MARGIN as *const c_void,
+            std::mem::size_of::<FRAME_MARGIN>() as DWORD,
         ) >= 0
     }
 }
@@ -2249,16 +2389,99 @@ fn set_dwm_border_hidden(hwnd: HWND, hidden: bool) -> bool {
     }
 }
 
-fn apply_crop_rgn(hwnd: HWND, w: i32, visible_h: i32, corner_d: i32, redraw: BOOL) -> bool {
-    if hwnd.is_null() || w <= 0 || visible_h <= 0 || unsafe { IsWindow(hwnd) == 0 } {
+fn set_dwm_nc_rendering_disabled(hwnd: HWND, disabled: bool) -> bool {
+    let policy = if disabled { DWMNCRP_DISABLED } else { DWMNCRP_USEWINDOWSTYLE };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            &policy as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as DWORD,
+        ) >= 0
+    }
+}
+
+fn ensure_dwm_frame_styles_intact(hwnd: HWND) -> bool {
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
+        return false;
+    }
+    unsafe {
+        let cur = GetWindowLongW(hwnd, GWL_STYLE) as DWORD;
+        if (cur & DWM_FRAME_WINDOW_STYLES) != DWM_FRAME_WINDOW_STYLES {
+            let restored = cur | DWM_FRAME_WINDOW_STYLES;
+            SetWindowLongW(hwnd, GWL_STYLE, restored as LONG);
+            set_dwm_corner_preference(hwnd, false);
+            set_dwm_border_hidden(hwnd, false);
+            refresh_window_frame_crop(hwnd);
+            return true;
+        }
+    }
+    false
+}
+
+fn compute_crop_region_rect(
+    main_w: i32,
+    main_h: i32,
+    nc_left: i32,
+    nc_top: i32,
+    nc_right: i32,
+    client_bottom_in_win: i32,
+    ad_crop_in_client: i32,
+    border_mode: u8,
+    zoomed: bool,
+    dpi: UINT,
+) -> Option<(RECT, i32)> {
+    if main_w < 1 || main_h < 1 || ad_crop_in_client < 1 {
+        return None;
+    }
+    let rgn_bottom = client_bottom_in_win - ad_crop_in_client;
+    let total_cut = main_h - rgn_bottom;
+    if rgn_bottom <= nc_top + 100 || total_cut < 1 || total_cut * 100 > main_h * 40 {
+        return None;
+    }
+    let (rgn_left, rgn_top, rgn_right, corner_d) = if zoomed {
+        (nc_left.max(0), nc_top.max(0), main_w - nc_right.max(0), 0)
+    } else if border_mode == 2 {
+        // Under DWMNCRP_DISABLED, clip strictly to the client rect (nc_left, nc_top, main_w - nc_right)
+        // so Windows Aero Basic light/blue non-client borders never appear on top/left/right edges!
+        // All 8 resize edges are handled seamlessly by the transparent hollow-frame owned WS_POPUP grip.
+        (
+            nc_left.max(0),
+            nc_top.max(0),
+            main_w - nc_right.max(0),
+            scale_dpi_i32(16, 144, dpi),
+        )
+    } else {
+        (0, 0, main_w, scale_dpi_i32(16, 144, dpi))
+    };
+    if rgn_right <= rgn_left || rgn_bottom <= rgn_top {
+        return None;
+    }
+    Some((
+        RECT {
+            left: rgn_left,
+            top: rgn_top,
+            right: rgn_right,
+            bottom: rgn_bottom,
+        },
+        corner_d,
+    ))
+}
+
+fn apply_crop_rgn_rect(hwnd: HWND, rc: RECT, corner_d: i32, redraw: BOOL) -> bool {
+    if hwnd.is_null()
+        || rc.right <= rc.left
+        || rc.bottom <= rc.top
+        || unsafe { IsWindow(hwnd) == 0 }
+    {
         return false;
     }
     unsafe {
         // GDI CreateRoundRectRgn produces (w-1)x(h-1) unless +1 is passed; CreateRectRgn is exact.
         let rgn = if corner_d > 0 {
-            CreateRoundRectRgn(0, 0, w + 1, visible_h + 1, corner_d, corner_d)
+            CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, corner_d, corner_d)
         } else {
-            CreateRectRgn(0, 0, w, visible_h)
+            CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom)
         };
         if rgn.is_null() {
             return false;
@@ -2269,6 +2492,265 @@ fn apply_crop_rgn(hwnd: HWND, w: i32, visible_h: i32, corner_d: i32, redraw: BOO
         }
         true
     }
+}
+
+fn read_client_insets_in_win(owner: HWND, main_rc: &RECT) -> (i32, i32, i32, i32, i32, i32, i32) {
+    let main_w = main_rc.right - main_rc.left;
+    let main_h = main_rc.bottom - main_rc.top;
+    let mut crc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if unsafe { GetClientRect(owner, &mut crc) != 0 } && crc.right > 0 && crc.bottom > 0 {
+        let mut pt0 = POINT { x: 0, y: 0 };
+        let mut pt1 = POINT { x: crc.right, y: crc.bottom };
+        if unsafe { ClientToScreen(owner, &mut pt0) != 0 && ClientToScreen(owner, &mut pt1) != 0 } {
+            let nc_left = (pt0.x - main_rc.left).max(0).min(48);
+            let nc_top = (pt0.y - main_rc.top).max(0).min(48);
+            let nc_right = (main_rc.right - pt1.x).max(0).min(48);
+            let nc_bottom = (main_rc.bottom - pt1.y).max(0).min(48);
+            let client_bottom_in_win = (pt1.y - main_rc.top).clamp(1, main_h);
+            return (nc_left, nc_top, nc_right, nc_bottom, pt1.y, client_bottom_in_win, crc.right);
+        }
+    }
+    (0, 0, 0, 0, main_rc.bottom, main_h, main_w)
+}
+
+// Compute screen bounds & local hollow-frame cutout for the owned WS_POPUP resize grip.
+// Covers BOTH the entire invisible outer WS_THICKFRAME hit-test margin (win_rc.left..vis_l,
+// vis_r..win_rc.right, win_rc.top..vis_t, plus below the cropped bottom) AND a thin 2-4 DIP
+// inner edge so Windows 11 win32k NEVER leaks edge drags into the owner's flashing native resize!
+fn compute_popup_grip_geometry(main_rc: RECT, target_rgn: RECT, scale: f64) -> (RECT, RECT, RECT) {
+    let vis_l = main_rc.left + target_rgn.left;
+    let vis_t = main_rc.top + target_rgn.top;
+    let vis_r = main_rc.left + target_rgn.right;
+    let vis_b = main_rc.top + target_rgn.bottom;
+
+    let out_side = (7.0 * scale).round().max(6.0) as i32;
+    let out_top = (5.0 * scale).round().max(4.0) as i32;
+    let out_bot = (6.0 * scale).round().max(5.0) as i32;
+
+    let pop = RECT {
+        left: main_rc.left.min(vis_l - out_side),
+        top: main_rc.top.min(vis_t - out_top),
+        right: main_rc.right.max(vis_r + out_side),
+        bottom: vis_b + out_bot,
+    };
+    let pw = (pop.right - pop.left).max(1);
+    let ph = (pop.bottom - pop.top).max(1);
+
+    let in_pad_l = (4.5 * scale).round().max(3.0) as i32;
+    let in_pad_r = (3.0 * scale).round().max(2.0) as i32;
+    let in_pad_t = (3.5 * scale).round().max(2.0) as i32;
+    let in_pad_b = (5.0 * scale).round().max(4.0) as i32;
+
+    let in_l = ((vis_l - pop.left) + in_pad_l).clamp(1, pw / 2);
+    let in_t = ((vis_t - pop.top) + in_pad_t).clamp(1, ph / 2);
+    let in_r = ((vis_r - pop.left) - in_pad_r).clamp(in_l, pw);
+    let in_b = ((vis_b - pop.top) - in_pad_b).clamp(in_t, ph);
+    let inner = RECT { left: in_l, top: in_t, right: in_r, bottom: in_b };
+
+    // Carve out the top-right window control buttons (-, [], X) inside visible client area
+    // while keeping the outer top/right margins above/outside the buttons active for resize!
+    let btn_w = (105.0 * scale).round() as i32;
+    let btn_h = (32.0 * scale).round() as i32;
+    let vis_r_loc = (vis_r - pop.left).clamp(in_l, pw);
+    let vis_t_loc = (vis_t - pop.top).clamp(0, in_b);
+    let btn_guard = RECT {
+        left: (vis_r_loc - btn_w).max(in_l),
+        top: vis_t_loc,
+        right: vis_r_loc,
+        bottom: (vis_t_loc + btn_h).min(in_b),
+    };
+    (pop, inner, btn_guard)
+}
+
+fn apply_hollow_grip_rgn(hwnd: HWND, w: i32, h: i32, inner: RECT, btn_guard: RECT) {
+    if hwnd.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    unsafe {
+        let r_outer = CreateRectRgn(0, 0, w, h);
+        if r_outer.is_null() {
+            return;
+        }
+        let r_frame = CreateRectRgn(0, 0, 1, 1);
+        if r_frame.is_null() {
+            DeleteObject(r_outer);
+            return;
+        }
+        let r_inner = CreateRectRgn(inner.left, inner.top, inner.right, inner.bottom);
+        if !r_inner.is_null() {
+            CombineRgn(r_frame, r_outer, r_inner, RGN_DIFF);
+            DeleteObject(r_inner);
+        } else {
+            CombineRgn(r_frame, r_outer, ptr::null_mut(), 5);
+        }
+        DeleteObject(r_outer);
+
+        if btn_guard.right > btn_guard.left && btn_guard.bottom > btn_guard.top {
+            let r_btn = CreateRectRgn(btn_guard.left, btn_guard.top, btn_guard.right, btn_guard.bottom);
+            if !r_btn.is_null() {
+                CombineRgn(r_frame, r_frame, r_btn, RGN_DIFF);
+                DeleteObject(r_btn);
+            }
+        }
+        if SetWindowRgn(hwnd, r_frame, 0) == 0 {
+            DeleteObject(r_frame);
+        }
+    }
+}
+
+fn ensure_crop_grip_window_ui(st: &mut CoverUiState, desired_owner: HWND, shared: &CoverShared) {
+    let need_recreate = !st.cover_is_grip
+        || st.owner_hwnd != desired_owner
+        || (!st.cover_hwnd.is_null() && unsafe { IsWindow(st.cover_hwnd) == 0 })
+        || (st.cover_hwnd.is_null() && !desired_owner.is_null());
+
+    if !need_recreate {
+        return;
+    }
+
+    detach_and_destroy_cover(st);
+    st.owner_hwnd = desired_owner;
+    if desired_owner.is_null() || unsafe { IsWindow(desired_owner) == 0 } {
+        return;
+    }
+
+    let cls_name = to_wide("KakaoLightBannerCover");
+    let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+    // Owned WS_POPUP (NOT WS_CHILD) so the grip sits strictly above owner in Z-order and covers
+    // owner's entire outer invisible WS_THICKFRAME border (left/right/top 12px) + cropped bottom!
+    // Omit WS_EX_NOACTIVATE so clicking an edge activates our own thread for 100% reliable SetCapture.
+    let pop = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            cls_name.as_ptr(),
+            ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            desired_owner,
+            ptr::null_mut(),
+            hinst,
+            ptr::null_mut(),
+        )
+    };
+    if !pop.is_null() {
+        unsafe {
+            SetLayeredWindowAttributes(pop, 0, 1, LWA_ALPHA);
+            if shared.exclude_from_capture {
+                SetWindowDisplayAffinity(pop, WDA_EXCLUDEFROMCAPTURE);
+            }
+        }
+        st.cover_hwnd = pop;
+        st.is_child = false;
+        st.cover_is_grip = true;
+        st.visible = false;
+        st.topmost = false;
+        st.last_client_w = 0;
+        st.last_client_h = 0;
+        st.last_dpi = 0;
+        st.last_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        st.grip_in = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        st.zoomed = false;
+        COVER_UI.with(|c| c.set(*st));
+    }
+}
+
+fn sync_crop_grip_ui(st: &mut CoverUiState, owner: HWND, shared: &CoverShared, main_rc: RECT, target_rgn: RECT, dpi: UINT, zoomed: bool) {
+    if zoomed || (target_rgn.right - target_rgn.left) < 60 || (target_rgn.bottom - target_rgn.top) < 60 {
+        if st.cover_is_grip && st.visible && !st.cover_hwnd.is_null() && unsafe { IsWindow(st.cover_hwnd) != 0 } {
+            let g = st.cover_hwnd;
+            st.visible = false;
+            st.zoomed = zoomed;
+            COVER_UI.with(|c| c.set(*st));
+            unsafe { ShowWindow(g, SW_HIDE); }
+        }
+        return;
+    }
+
+    ensure_crop_grip_window_ui(st, owner, shared);
+    let grip = st.cover_hwnd;
+    if grip.is_null() || !st.cover_is_grip || unsafe { IsWindow(grip) == 0 } {
+        return;
+    }
+
+    let owner_topmost = unsafe { (GetWindowLongW(owner, GWL_EXSTYLE) as DWORD & WS_EX_TOPMOST) != 0 };
+    if owner_topmost != st.topmost {
+        st.topmost = owner_topmost;
+        COVER_UI.with(|c| c.set(*st));
+        unsafe {
+            SetWindowPos(
+                grip,
+                if owner_topmost { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    let scale = if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 };
+    let (pop, inner, btn_guard) = compute_popup_grip_geometry(main_rc, target_rgn, scale);
+    let pw = (pop.right - pop.left).max(1);
+    let ph = (pop.bottom - pop.top).max(1);
+    let prev_w = st.last_rect.right - st.last_rect.left;
+    let prev_h = st.last_rect.bottom - st.last_rect.top;
+
+    if st.visible
+        && pop == st.last_rect
+        && inner == st.grip_in
+        && dpi == st.last_dpi
+        && !st.zoomed
+    {
+        return;
+    }
+
+    let pure_move = st.visible
+        && pw == prev_w
+        && ph == prev_h
+        && inner == st.grip_in
+        && dpi == st.last_dpi
+        && !st.zoomed;
+
+    st.scale_x1000 = (scale * 1000.0).round() as i32;
+    st.last_rect = pop;
+    st.grip_in = inner;
+    st.last_dpi = dpi;
+    st.zoomed = false;
+    st.visible = true;
+    COVER_UI.with(|c| c.set(*st));
+
+    if pure_move {
+        unsafe {
+            SetWindowPos(
+                grip,
+                ptr::null_mut(),
+                pop.left,
+                pop.top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        return;
+    }
+
+    unsafe {
+        SetWindowPos(
+            grip,
+            ptr::null_mut(),
+            pop.left,
+            pop.top,
+            pw,
+            ph,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+    apply_hollow_grip_rgn(grip, pw, ph, inner, btn_guard);
+    unsafe { InvalidateRect(grip, ptr::null(), 0); }
 }
 
 fn refresh_window_frame_crop(hwnd: HWND) {
@@ -2462,21 +2944,30 @@ fn collapse_ad_window(ad_win: HWND) {
 }
 
 fn clear_main_crop_ui(st: &mut CoverUiState, shared: &CoverShared, restore_ad: bool) {
+    cancel_ghost_resize_ui();
     let owner = st.owner_hwnd;
     let prev_border_mode = st.crop_border_mode;
-    let was_active = st.crop_active || st.crop_style_changed || prev_border_mode != 0;
+    let was_active = st.crop_active || prev_border_mode != 0;
     let ad_hwnd = st.crop_ad_hwnd;
+
+    if st.cover_is_grip && !st.cover_hwnd.is_null() {
+        detach_and_destroy_cover(st);
+    }
 
     st.crop_active = false;
     st.crop_border_mode = 0;
     st.crop_applied_w = 0;
     st.crop_applied_h = 0;
-    st.crop_applied_crop_h = 0;
+    st.crop_applied_rgn = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     st.crop_applied_dpi = 0;
     st.crop_applied_zoomed = false;
+    st.crop_recheck_count = 0;
+    st.in_movesize = false;
     shared.crop_active.store(false, Ordering::Release);
-    shared.crop_w.store(0, Ordering::Release);
-    shared.crop_visible_h.store(0, Ordering::Release);
+    shared.crop_rgn_left.store(0, Ordering::Release);
+    shared.crop_rgn_top.store(0, Ordering::Release);
+    shared.crop_rgn_right.store(0, Ordering::Release);
+    shared.crop_rgn_bottom.store(0, Ordering::Release);
     shared.crop_corner_d.store(0, Ordering::Release);
     shared.crop_border_mode.store(0, Ordering::Release);
 
@@ -2489,26 +2980,15 @@ fn clear_main_crop_ui(st: &mut CoverUiState, shared: &CoverShared, restore_ad: b
     }
 
     if !owner.is_null() && unsafe { IsWindow(owner) != 0 } {
-        if st.crop_style_changed {
-            unsafe {
-                let cur = GetWindowLongW(owner, GWL_STYLE) as DWORD;
-                let base = if st.crop_orig_style != 0 {
-                    st.crop_orig_style | DWM_FRAME_WINDOW_STYLES
-                } else {
-                    (cur & !WINDOW_STATE_STYLES) | DWM_FRAME_WINDOW_STYLES
-                };
-                let restored = base | (cur & WINDOW_STATE_STYLES);
-                SetWindowLongW(owner, GWL_STYLE, restored as LONG);
-            }
-            st.crop_style_changed = false;
-        }
-        if was_active {
+        let style_repaired = ensure_dwm_frame_styles_intact(owner);
+        if was_active || style_repaired {
             if !shared.main_curtain_active.load(Ordering::Acquire) {
                 unsafe { SetWindowRgn(owner, ptr::null_mut(), 1); }
             }
             if prev_border_mode == 1 {
-                set_dwm_border_margins(owner, 0);
+                set_dwm_border_margins(owner, 0, 0, 0, 0);
             }
+            set_dwm_nc_rendering_disabled(owner, false);
             set_dwm_border_hidden(owner, false);
             set_dwm_corner_preference(owner, false);
             refresh_window_frame_crop(owner);
@@ -2517,12 +2997,10 @@ fn clear_main_crop_ui(st: &mut CoverUiState, shared: &CoverShared, restore_ad: b
                     owner,
                     ptr::null(),
                     ptr::null_mut(),
-                    RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME,
+                    RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME,
                 );
             }
         }
-    } else {
-        st.crop_style_changed = false;
     }
 
     if restore_ad && !ad_hwnd.is_null() && unsafe { IsWindow(ad_hwnd) != 0 } {
@@ -2541,12 +3019,15 @@ fn sync_main_crop_ui(st: &mut CoverUiState, owner: HWND, shared: &CoverShared, f
         return;
     }
 
+    // Self-heal if an older KakaoLight run left WS_CAPTION | WS_THICKFRAME stripped!
+    let style_repaired = ensure_dwm_frame_styles_intact(owner);
+
     let mut main_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     if unsafe { GetWindowRect(owner, &mut main_rc) == 0 } {
         return;
     }
-    let mut main_w = main_rc.right - main_rc.left;
-    let mut main_h = main_rc.bottom - main_rc.top;
+    let main_w = main_rc.right - main_rc.left;
+    let main_h = main_rc.bottom - main_rc.top;
     if main_w < 1 || main_h < 1 {
         return;
     }
@@ -2566,19 +3047,8 @@ fn sync_main_crop_ui(st: &mut CoverUiState, owner: HWND, shared: &CoverShared, f
         return;
     }
 
-    // Compute live non-client bottom inset (auto-drops from ~12px to 0px once style is stripped!)
-    let calc_client_bottom = |mrc: &RECT| -> (i32, i32) {
-        let mut crc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        if unsafe { GetClientRect(owner, &mut crc) != 0 } && crc.bottom > 0 {
-            let mut pt = POINT { x: 0, y: crc.bottom };
-            if unsafe { ClientToScreen(owner, &mut pt) != 0 } {
-                let nc_bot = (mrc.bottom - pt.y).max(0).min(48);
-                return (pt.y, nc_bot);
-            }
-        }
-        (mrc.bottom, 0)
-    };
-    let (client_bottom_screen, mut nonclient_bottom) = calc_client_bottom(&main_rc);
+    let (nc_left, nc_top, nc_right, nc_bottom, client_bottom_screen, client_bottom_in_win, _client_w) =
+        read_client_insets_in_win(owner, &main_rc);
 
     // Detect & collapse WebView2 ad container (skipped when block_webview2=true -> 0 overhead!)
     if !shared.block_webview2 {
@@ -2621,138 +3091,150 @@ fn sync_main_crop_ui(st: &mut CoverUiState, owner: HWND, shared: &CoverShared, f
         }
     }
 
-    let calc_crop_height = |st_ref: &CoverUiState, nc_bot: i32| -> i32 {
-        let sep_h = (scale * 1.5).round().max(1.0) as i32;
-        if st_ref.crop_measured_ad_h > 0 && st_ref.crop_measured_dpi > 0 {
-            let ad_h = scale_dpi_i32(st_ref.crop_measured_ad_h, st_ref.crop_measured_dpi, dpi);
-            let pad = scale_dpi_i32(st_ref.crop_measured_in_client_pad, st_ref.crop_measured_dpi, dpi);
-            ad_h + pad + nc_bot + sep_h
-        } else {
-            let banner_px = (shared.banner_dip as f64 * scale).round() as i32;
-            banner_px + nc_bot + sep_h
-        }
+    let sep_h = (scale * 1.5).round().max(1.0) as i32;
+    let ad_crop_in_client = if st.crop_measured_ad_h > 0 && st.crop_measured_dpi > 0 {
+        let ad_h = scale_dpi_i32(st.crop_measured_ad_h, st.crop_measured_dpi, dpi);
+        let pad = scale_dpi_i32(st.crop_measured_in_client_pad, st.crop_measured_dpi, dpi);
+        ad_h + pad + sep_h
+    } else {
+        let banner_px = (shared.banner_dip as f64 * scale).round() as i32;
+        banner_px + sep_h
     };
+    let dwm_bottom_crop = ad_crop_in_client + nc_bottom;
 
-    let mut crop_height = calc_crop_height(st, nonclient_bottom);
-    if crop_height < 1 || crop_height * 100 > main_h * 35 {
-        return;
+    // Resolve border mode once (try 8-byte FRAME_MARGIN DWMWA_BORDER_MARGINS=40 first, else DWMNCRP_DISABLED=2).
+    // Note: on Windows 11 Build 26200, cross-process attribute 40 returns E_ACCESSDENIED (0x80070005),
+    // cleanly selecting DWMNCRP_DISABLED while keeping WS_CAPTION|WS_THICKFRAME 100% intact!
+    let mut dwm_updated = false;
+    if st.crop_border_mode == 0 {
+        if set_dwm_border_margins(
+            owner,
+            nc_left.max(1),
+            nc_right.max(1),
+            nc_top.max(1),
+            dwm_bottom_crop.max(1),
+        ) {
+            st.crop_border_mode = 1;
+            dwm_updated = true;
+        } else {
+            set_dwm_border_hidden(owner, false);
+            set_dwm_corner_preference(owner, false);
+            let _ = set_dwm_nc_rendering_disabled(owner, true);
+            st.crop_border_mode = 2;
+            dwm_updated = true;
+        }
     }
 
-    // FAST PATH during pure drag/move (same size, crop, DPI, zoomed state -> 0 mutating Win32 calls!)
-    let geometry_changed = !st.crop_active
-        || force_geometry
+    let (target_rgn, corner_d) = match compute_crop_region_rect(
+        main_w,
+        main_h,
+        nc_left,
+        nc_top,
+        nc_right,
+        client_bottom_in_win,
+        ad_crop_in_client,
+        st.crop_border_mode,
+        zoomed,
+        dpi,
+    ) {
+        Some(v) => v,
+        None => return,
+    };
+
+    // Verify actual OS window region box (~1us GDI call) so any Qt6/DWM resize/show reset
+    // is caught and healed immediately even when main_w/main_h haven't changed!
+    let mut rgn_mismatch = false;
+    if st.crop_active {
+        let mut cur_rgn = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let rtype = unsafe { GetWindowRgnBox(owner, &mut cur_rgn) };
+        if rtype <= 1 || cur_rgn != target_rgn {
+            rgn_mismatch = true;
+        }
+    }
+
+    let size_or_state_changed = !st.crop_active
+        || style_repaired
+        || dwm_updated
         || st.crop_applied_w != main_w
         || st.crop_applied_h != main_h
-        || st.crop_applied_crop_h != crop_height
+        || st.crop_applied_rgn != target_rgn
         || st.crop_applied_dpi != dpi
         || st.crop_applied_zoomed != zoomed;
 
+    let geometry_changed = size_or_state_changed || force_geometry || rgn_mismatch;
+
+    // FAST PATH during pure drag/move (exact same size, region, DPI, zoomed state -> only move invisible grip!)
     if !geometry_changed {
+        sync_crop_grip_ui(st, owner, shared, main_rc, target_rgn, dpi, zoomed);
+        st.crop_recheck_count = 0;
         COVER_UI.with(|c| c.set(*st));
         return;
     }
 
-    let mut frame_changed = false;
-    if st.crop_border_mode == 0 || (st.crop_border_mode == 1 && geometry_changed) {
-        if set_dwm_border_margins(owner, crop_height) {
-            st.crop_border_mode = 1;
-        } else {
-            // Note: DWMWA_BORDER_COLOR=NONE (PR #118) leaves DWM's full-height bottom drop shadow
-            // and a 2px white non-client top bar under SetWindowRgn on Windows 11. Stripping
-            // DWM_FRAME_WINDOW_STYLES + DWMWCP_DONOTROUND eliminates both cleanly.
-            set_dwm_border_hidden(owner, false);
-            st.crop_border_mode = 3;
-        }
-    }
-
-    if st.crop_border_mode != 3 {
-        // Ensure WS_CAPTION | WS_THICKFRAME are intact (even if previously stripped by an earlier run)
-        let cur = unsafe { GetWindowLongW(owner, GWL_STYLE) as DWORD };
-        if st.crop_style_changed || (cur & DWM_FRAME_WINDOW_STYLES) != DWM_FRAME_WINDOW_STYLES {
-            let base = if st.crop_orig_style != 0 {
-                st.crop_orig_style | DWM_FRAME_WINDOW_STYLES
-            } else {
-                (cur & !WINDOW_STATE_STYLES) | DWM_FRAME_WINDOW_STYLES
-            };
-            let restored = base | (cur & WINDOW_STATE_STYLES);
-            unsafe { SetWindowLongW(owner, GWL_STYLE, restored as LONG); }
-            set_dwm_corner_preference(owner, false);
-            st.crop_style_changed = false;
-            frame_changed = true;
-        }
-    } else {
-        let cur_style = unsafe { GetWindowLongW(owner, GWL_STYLE) as DWORD };
-        if !st.crop_style_changed {
-            // Always record DWM_FRAME_WINDOW_STYLES in original style so recovery works even after crash!
-            st.crop_orig_style = (cur_style & !WINDOW_STATE_STYLES) | DWM_FRAME_WINDOW_STYLES;
-        }
-        let mut target_style = (st.crop_orig_style | (cur_style & WINDOW_STATE_STYLES)) & !DWM_FRAME_WINDOW_STYLES;
-        if zoomed {
-            target_style |= st.crop_orig_style & DWM_FRAME_WINDOW_STYLES;
-        }
-        if cur_style != target_style {
-            unsafe { SetWindowLongW(owner, GWL_STYLE, target_style as LONG); }
-            frame_changed = true;
-        }
-        let actual_style = unsafe { GetWindowLongW(owner, GWL_STYLE) as DWORD };
-        let stripped_now = (actual_style & DWM_FRAME_WINDOW_STYLES) != (st.crop_orig_style & DWM_FRAME_WINDOW_STYLES);
-        if st.crop_style_changed != stripped_now {
-            set_dwm_corner_preference(owner, stripped_now);
-            st.crop_style_changed = stripped_now;
-            frame_changed = true;
-        }
-    }
-
-    if frame_changed || (st.crop_border_mode == 1 && geometry_changed) {
-        refresh_window_frame_crop(owner);
-        // Re-read rect & non-client bottom immediately after SWP_FRAMECHANGED so crop_height is exact!
-        if unsafe { GetWindowRect(owner, &mut main_rc) != 0 } {
-            main_w = main_rc.right - main_rc.left;
-            main_h = main_rc.bottom - main_rc.top;
-            let (_, nc_after) = calc_client_bottom(&main_rc);
-            nonclient_bottom = nc_after;
-            crop_height = calc_crop_height(st, nonclient_bottom);
-        }
-    }
-
-    let visible_h = main_h - crop_height;
-    if main_w < 1 || visible_h < 1 {
-        return;
-    }
-    let corner_d = if zoomed { 0 } else { scale_dpi_i32(16, 144, dpi) };
-
-    if !shared.main_curtain_active.load(Ordering::Acquire) {
-        if !apply_crop_rgn(owner, main_w, visible_h, corner_d, 1) {
-            return;
-        }
-        unsafe {
-            RedrawWindow(
+    if !st.in_movesize {
+        if st.crop_border_mode == 1 && size_or_state_changed {
+            let _ = set_dwm_border_margins(
                 owner,
-                ptr::null(),
-                ptr::null_mut(),
-                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME,
+                nc_left.max(1),
+                nc_right.max(1),
+                nc_top.max(1),
+                dwm_bottom_crop.max(1),
             );
+            refresh_window_frame_crop(owner);
+        } else if st.crop_border_mode == 2 && (dwm_updated || style_repaired || rgn_mismatch) {
+            // Ensure DWM NC rendering stays disabled (required so Qt6/DWM never discards SetWindowRgn!)
+            let _ = set_dwm_nc_rendering_disabled(owner, true);
+        }
+    }
+
+    // Ultra-low-latency region re-application: NEVER call synchronous cross-process
+    // RedrawWindow(RDW_UPDATENOW | RDW_FRAME) here — that stalled the cover UI thread 5-15ms!
+    if !shared.main_curtain_active.load(Ordering::Acquire) {
+        if !apply_crop_rgn_rect(owner, target_rgn, corner_d, 1) {
+            return;
         }
     }
 
     st.crop_active = true;
     st.crop_applied_w = main_w;
     st.crop_applied_h = main_h;
-    st.crop_applied_crop_h = crop_height;
+    st.crop_applied_rgn = target_rgn;
     st.crop_applied_dpi = dpi;
     st.crop_applied_zoomed = zoomed;
 
-    shared.crop_w.store(main_w, Ordering::Release);
-    shared.crop_visible_h.store(visible_h, Ordering::Release);
+    shared.crop_rgn_left.store(target_rgn.left, Ordering::Release);
+    shared.crop_rgn_top.store(target_rgn.top, Ordering::Release);
+    shared.crop_rgn_right.store(target_rgn.right, Ordering::Release);
+    shared.crop_rgn_bottom.store(target_rgn.bottom, Ordering::Release);
     shared.crop_corner_d.store(corner_d, Ordering::Release);
     shared.crop_border_mode.store(st.crop_border_mode as i32, Ordering::Release);
     shared.crop_active.store(true, Ordering::Release);
     shared.cover_ready.store(true, Ordering::Release);
-    COVER_UI.with(|c| c.set(*st));
 
-    // One-shot 120ms follow-up check after style change in case Qt6 reflows asynchronously
-    if frame_changed && !st.ctrl_hwnd.is_null() {
-        unsafe { SetTimer(st.ctrl_hwnd, TIMER_ID_CROP_REFRESH, 120, ptr::null()); }
+    // During an active OS movesize loop, defer grip reposition & follow-up timers until MOVESIZEEND
+    // so SetWindowRgn repair runs on the shortest possible path (<0.1ms)!
+    if st.in_movesize {
+        COVER_UI.with(|c| c.set(*st));
+        return;
+    }
+
+    // Sync transparent hollow-frame owned WS_POPUP resize grip (covers outer 12px border + 8 edges!)
+    sync_crop_grip_ui(st, owner, shared, main_rc, target_rgn, dpi, zoomed);
+
+    // Bounded 2-stage follow-up timer (16ms first -> 50ms second) to catch async Qt6 SetWindowRgn resets
+    let need_recheck = size_or_state_changed || force_geometry || (rgn_mismatch && st.crop_recheck_count < 2);
+    let delay_ms = if size_or_state_changed || force_geometry {
+        st.crop_recheck_count = 0;
+        16
+    } else if rgn_mismatch {
+        st.crop_recheck_count = st.crop_recheck_count.saturating_add(1);
+        50
+    } else {
+        50
+    };
+    COVER_UI.with(|c| c.set(*st));
+    if need_recheck && !st.ctrl_hwnd.is_null() {
+        unsafe { SetTimer(st.ctrl_hwnd, TIMER_ID_CROP_REFRESH, delay_ms, ptr::null()); }
     }
 }
 
@@ -2762,6 +3244,7 @@ fn detach_and_destroy_cover(st: &mut CoverUiState) {
     st.cover_hwnd = ptr::null_mut();
     st.visible = false;
     st.is_child = false;
+    st.cover_is_grip = false;
     st.last_client_w = 0;
     st.last_client_h = 0;
     st.last_dpi = 0;
@@ -2780,7 +3263,8 @@ fn detach_and_destroy_cover(st: &mut CoverUiState) {
 }
 
 fn ensure_cover_window_ui(st: &mut CoverUiState, desired_owner: HWND, shared: &CoverShared) {
-    let need_recreate = st.owner_hwnd != desired_owner
+    let need_recreate = st.cover_is_grip
+        || st.owner_hwnd != desired_owner
         || (!st.cover_hwnd.is_null() && unsafe { IsWindow(st.cover_hwnd) } == 0)
         || (st.cover_hwnd.is_null() && !desired_owner.is_null());
 
@@ -2887,18 +3371,16 @@ fn sync_cover_ui(force_geometry: bool) {
     let cover_enabled = shared.enabled.load(Ordering::Acquire);
     let is_crop_mode = shared.crop_mode.load(Ordering::Acquire);
 
-    if st.owner_hwnd != desired_owner && (st.crop_active || st.crop_style_changed) {
+    if st.owner_hwnd != desired_owner && (st.crop_active || st.crop_border_mode != 0) {
         clear_main_crop_ui(&mut st, shared, true);
     }
 
-    if !cover_enabled || is_crop_mode {
+    if !cover_enabled {
         if !st.cover_hwnd.is_null() {
             detach_and_destroy_cover(&mut st);
-            if !cover_enabled {
-                shared.cover_ready.store(false, Ordering::Release);
-            }
         }
-        if !cover_enabled && (st.crop_active || st.crop_style_changed) {
+        shared.cover_ready.store(false, Ordering::Release);
+        if st.crop_active || st.crop_border_mode != 0 {
             clear_main_crop_ui(&mut st, shared, true);
         }
         if st.owner_hwnd != desired_owner {
@@ -2909,8 +3391,24 @@ fn sync_cover_ui(force_geometry: bool) {
             st.suppress_main_until_ms = 0;
             COVER_UI.with(|c| c.set(st));
         }
+    } else if is_crop_mode {
+        // Destroy opaque banner cover when switching into crop mode; keep crop's transparent grip intact!
+        if !st.cover_hwnd.is_null() && !st.cover_is_grip {
+            detach_and_destroy_cover(&mut st);
+        }
+        if st.owner_hwnd != desired_owner {
+            if !st.cover_hwnd.is_null() {
+                detach_and_destroy_cover(&mut st);
+            }
+            st.owner_hwnd = desired_owner;
+            st.main_was_hidden = desired_owner.is_null()
+                || unsafe { IsWindowVisible(desired_owner) == 0 || IsIconic(desired_owner) != 0 };
+            st.main_auto_shown_ms = 0;
+            st.suppress_main_until_ms = 0;
+            COVER_UI.with(|c| c.set(st));
+        }
     } else {
-        if st.crop_active || st.crop_style_changed {
+        if st.crop_active || st.crop_border_mode != 0 {
             clear_main_crop_ui(&mut st, shared, false);
         }
         ensure_cover_window_ui(&mut st, desired_owner, shared);
@@ -2932,13 +3430,18 @@ fn sync_cover_ui(force_geometry: bool) {
             let logged = shared.logged_in.load(Ordering::Acquire);
             let has_sb = shared.has_sidebar.load(Ordering::Acquire);
             if !logged || !has_sb {
-                if st.crop_active || st.crop_style_changed {
+                if st.crop_active || st.crop_border_mode != 0 || st.cover_is_grip {
                     clear_main_crop_ui(&mut st, shared, false);
                 }
             } else if owner_shown {
                 sync_main_crop_ui(&mut st, owner, shared, force_geometry);
+            } else if st.cover_is_grip && st.visible && !st.cover_hwnd.is_null() {
+                let g = st.cover_hwnd;
+                st.visible = false;
+                COVER_UI.with(|c| c.set(st));
+                unsafe { ShowWindow(g, SW_HIDE); }
             }
-            // When !owner_shown (hidden to tray / minimized): keep crop style & region intact for 0-churn restore!
+            // When !owner_shown (hidden to tray / minimized): keep crop DWM policy & region intact for 0-churn restore!
         } else if !cover.is_null() && unsafe { IsWindow(cover) } != 0 {
             let should_show = cover_enabled
                 && owner_shown
@@ -3131,19 +3634,476 @@ fn sync_cover_ui(force_geometry: bool) {
     }
 }
 
-extern "system" fn cover_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+fn compute_ghost_resize_rects(
+    start_vis: RECT,
+    ht: isize,
+    dx: i32,
+    dy: i32,
+    min_vis_w: i32,
+    min_vis_h: i32,
+    nc_left: i32,
+    nc_top: i32,
+    nc_right: i32,
+    extra_bottom: i32,
+) -> (RECT, RECT) {
+    let mut vis = start_vis;
+    let min_w = min_vis_w.max(120);
+    let min_h = min_vis_h.max(160);
+    match ht {
+        HTLEFT | HTTOPLEFT | HTBOTTOMLEFT => {
+            vis.left = (start_vis.left + dx).min(start_vis.right - min_w);
+        }
+        HTRIGHT | HTTOPRIGHT | HTBOTTOMRIGHT => {
+            vis.right = (start_vis.right + dx).max(start_vis.left + min_w);
+        }
+        _ => {}
+    }
+    match ht {
+        HTTOP | HTTOPLEFT | HTTOPRIGHT => {
+            vis.top = (start_vis.top + dy).min(start_vis.bottom - min_h);
+        }
+        HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT => {
+            vis.bottom = (start_vis.bottom + dy).max(start_vis.top + min_h);
+        }
+        _ => {}
+    }
+    let win = RECT {
+        left: vis.left - nc_left,
+        top: vis.top - nc_top,
+        right: vis.right + nc_right,
+        bottom: vis.bottom + extra_bottom,
+    };
+    (vis, win)
+}
+
+fn cursor_for_hit_test(ht: isize) -> usize {
+    match ht {
+        HTTOP | HTBOTTOM => IDC_SIZENS,
+        HTTOPLEFT | HTBOTTOMRIGHT => IDC_SIZENWSE,
+        HTTOPRIGHT | HTBOTTOMLEFT => IDC_SIZENESW,
+        HTLEFT | HTRIGHT => IDC_SIZEWE,
+        _ => IDC_ARROW,
+    }
+}
+
+extern "system" fn ghost_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE,
-        WM_SETCURSOR => {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            unsafe {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                GetClientRect(hwnd, &mut rc);
+                let dark = COVER_UI.with(|c| c.get().dark_mode);
+                let col = if dark { rgb(126, 178, 255) } else { rgb(42, 114, 218) };
+                let b = CreateSolidBrush(col);
+                FillRect(hdc, &rc, b);
+                DeleteObject(b);
+                EndPaint(hwnd, &ps);
+            }
+            0
+        }
+        WM_DESTROY => {
+            let mut gs = GHOST_RESIZE.with(|c| c.get());
+            if gs.ghost_hwnd == hwnd {
+                gs.ghost_hwnd = ptr::null_mut();
+                GHOST_RESIZE.with(|c| c.set(gs));
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn ensure_ghost_window_ui() -> HWND {
+    let mut gs = GHOST_RESIZE.with(|c| c.get());
+    if !gs.ghost_hwnd.is_null() && unsafe { IsWindow(gs.ghost_hwnd) != 0 } {
+        return gs.ghost_hwnd;
+    }
+    let cls_name = to_wide("KakaoLightGhostFrame");
+    let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+    let h = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            cls_name.as_ptr(),
+            ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null_mut(),
+        )
+    };
+    if !h.is_null() {
+        unsafe {
+            SetLayeredWindowAttributes(h, 0, 215, LWA_ALPHA);
+        }
+        gs.ghost_hwnd = h;
+        GHOST_RESIZE.with(|c| c.set(gs));
+    }
+    h
+}
+
+fn apply_ghost_ring_rgn(hwnd: HWND, w: i32, h: i32, thick: i32, corner_d: i32) {
+    if hwnd.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    let t = thick.clamp(2, (w / 4).min(h / 4).max(2));
+    unsafe {
+        let r_outer = if corner_d > 0 {
+            CreateRoundRectRgn(0, 0, w + 1, h + 1, corner_d, corner_d)
+        } else {
+            CreateRectRgn(0, 0, w, h)
+        };
+        if r_outer.is_null() {
+            return;
+        }
+        let r_ring = CreateRectRgn(0, 0, 1, 1);
+        if r_ring.is_null() {
+            DeleteObject(r_outer);
+            return;
+        }
+        let inner_cd = (corner_d - t * 2).max(0);
+        let r_inner = if inner_cd > 0 {
+            CreateRoundRectRgn(t, t, (w - t) + 1, (h - t) + 1, inner_cd, inner_cd)
+        } else {
+            CreateRectRgn(t, t, w - t, h - t)
+        };
+        if !r_inner.is_null() {
+            CombineRgn(r_ring, r_outer, r_inner, RGN_DIFF);
+            DeleteObject(r_inner);
+        } else {
+            CombineRgn(r_ring, r_outer, ptr::null_mut(), 5);
+        }
+        DeleteObject(r_outer);
+        if SetWindowRgn(hwnd, r_ring, 0) == 0 {
+            DeleteObject(r_ring);
+        }
+    }
+}
+
+fn update_ghost_overlay_ui(owner: HWND, vis: RECT, thick: i32, corner_d: i32) {
+    let ghost = ensure_ghost_window_ui();
+    if ghost.is_null() {
+        return;
+    }
+    let w = (vis.right - vis.left).max(1);
+    let h = (vis.bottom - vis.top).max(1);
+    let owner_topmost = !owner.is_null()
+        && unsafe { (GetWindowLongW(owner, GWL_EXSTYLE) as DWORD & WS_EX_TOPMOST) != 0 };
+    let z_after = if owner_topmost { HWND_TOPMOST } else { HWND_TOP };
+    unsafe {
+        SetWindowPos(
+            ghost,
+            z_after,
+            vis.left,
+            vis.top,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+    apply_ghost_ring_rgn(ghost, w, h, thick, corner_d);
+    unsafe { InvalidateRect(ghost, ptr::null(), 0); }
+}
+
+fn hide_ghost_overlay_ui() {
+    let ghost = GHOST_RESIZE.with(|c| c.get().ghost_hwnd);
+    if !ghost.is_null() && unsafe { IsWindow(ghost) != 0 } {
+        unsafe { ShowWindow(ghost, SW_HIDE); }
+    }
+}
+
+fn destroy_ghost_window_ui() {
+    cancel_ghost_resize_ui();
+    let mut gs = GHOST_RESIZE.with(|c| c.get());
+    let ghost = gs.ghost_hwnd;
+    gs.ghost_hwnd = ptr::null_mut();
+    GHOST_RESIZE.with(|c| c.set(gs));
+    if !ghost.is_null() && unsafe { IsWindow(ghost) != 0 } {
+        unsafe {
+            ShowWindow(ghost, SW_HIDE);
+            DestroyWindow(ghost);
+        }
+    }
+}
+
+fn hit_test_grip_nearest_edge_in(px: i32, py: i32, w: i32, h: i32, inner: RECT, scale: f64) -> isize {
+    let ht = hit_test_grip_point_in(px, py, w, h, inner, scale);
+    if ht != HTCLIENT || w <= 0 || h <= 0 {
+        return ht;
+    }
+    // WM_LBUTTONDOWN arrived inside the hollow-frame grip region itself -> snap 1px rounding boundary
+    // to the nearest resize edge so rapid clicks never fall through to HTCLIENT!
+    let corner = (14.0 * scale).round().max(10.0) as i32;
+    let c_l = inner.left + corner;
+    let c_r = inner.right - corner;
+    let c_t = inner.top + corner;
+    let c_b = inner.bottom - corner;
+    let dl = (px - inner.left).abs();
+    let dr = (inner.right - 1 - px).abs();
+    let dt = (py - inner.top).abs();
+    let db = (inner.bottom - 1 - py).abs();
+    let min_d = dl.min(dr).min(dt).min(db);
+    if min_d == db {
+        if px <= c_l { HTBOTTOMLEFT } else if px >= c_r { HTBOTTOMRIGHT } else { HTBOTTOM }
+    } else if min_d == dt {
+        if px <= c_l { HTTOPLEFT } else if px >= c_r { HTTOPRIGHT } else { HTTOP }
+    } else if min_d == dl {
+        if py <= c_t { HTTOPLEFT } else if py >= c_b { HTBOTTOMLEFT } else { HTLEFT }
+    } else {
+        if py <= c_t { HTTOPRIGHT } else if py >= c_b { HTBOTTOMRIGHT } else { HTRIGHT }
+    }
+}
+
+fn begin_ghost_resize_ui(grip_hwnd: HWND, owner: HWND, ht: isize, start_pt: POINT) -> bool {
+    if grip_hwnd.is_null() || owner.is_null() || unsafe { IsWindow(owner) == 0 || IsZoomed(owner) != 0 || IsIconic(owner) != 0 } {
+        return false;
+    }
+    let mut win_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if unsafe { GetWindowRect(owner, &mut win_rc) == 0 } {
+        return false;
+    }
+    let win_w = win_rc.right - win_rc.left;
+    let win_h = win_rc.bottom - win_rc.top;
+    if win_w < 100 || win_h < 100 {
+        return false;
+    }
+    let dpi = {
+        let d = unsafe { GetDpiForWindow(owner) };
+        if d > 0 { d } else { 96 }
+    };
+    let scale = dpi as f64 / 96.0;
+
+    // Resolve exact visible crop region: prefer live cropped rgn, else fall back to expected crop
+    // geometry (so a transient Qt6 full-window rgn reset never fails ghost resize into white fallback!).
+    let mut cur_rgn = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let rtype = unsafe { GetWindowRgnBox(owner, &mut cur_rgn) };
+    let rgn_looks_valid = rtype > 1
+        && cur_rgn.right > cur_rgn.left
+        && cur_rgn.bottom > cur_rgn.top
+        && cur_rgn.bottom < win_h - 40;
+    let crop_rgn = if rgn_looks_valid {
+        cur_rgn
+    } else {
+        let (nc_l, nc_t, nc_r, _nc_b, _cb_scr, cb_win, _cw) = read_client_insets_in_win(owner, &win_rc);
+        let banner_dip = cover_shared_ref().map(|s| s.banner_dip).unwrap_or(100);
+        let sep_h = (scale * 1.5).round().max(1.0) as i32;
+        let ad_crop = (banner_dip as f64 * scale).round() as i32 + sep_h;
+        let bmode = COVER_UI.with(|c| c.get().crop_border_mode).max(2);
+        match compute_crop_region_rect(win_w, win_h, nc_l, nc_t, nc_r, cb_win, ad_crop, bmode, false, dpi) {
+            Some((r, _)) => r,
+            None => return false,
+        }
+    };
+
+    // Owned WS_POPUP grip already received MA_ACTIVATE on our own thread before WM_LBUTTONDOWN ->
+    // keep our thread foreground during drag so SetCapture succeeds 100% with zero cross-process races!
+    unsafe {
+        SetCapture(grip_hwnd);
+        if GetCapture() != grip_hwnd {
+            return false;
+        }
+    }
+
+    let start_vis = RECT {
+        left: win_rc.left + crop_rgn.left,
+        top: win_rc.top + crop_rgn.top,
+        right: win_rc.left + crop_rgn.right,
+        bottom: win_rc.top + crop_rgn.bottom,
+    };
+    let corner_d = scale_dpi_i32(16, 144, dpi);
+    let border_px = (2.0 * scale).round().clamp(2.0, 4.0) as i32;
+
+    let mut gs = GHOST_RESIZE.with(|c| c.get());
+    gs.active = true;
+    gs.committing = false;
+    gs.ht = ht;
+    gs.start_pt = start_pt;
+    gs.start_vis = start_vis;
+    gs.last_vis = start_vis;
+    gs.last_win = win_rc;
+    gs.nc_left = crop_rgn.left;
+    gs.nc_top = crop_rgn.top;
+    gs.nc_right = win_w - crop_rgn.right;
+    gs.extra_bottom = win_h - crop_rgn.bottom;
+    gs.min_vis_w = (360.0 * scale).round() as i32;
+    gs.min_vis_h = (480.0 * scale).round() as i32;
+    gs.corner_d = corner_d;
+    gs.border_px = border_px;
+    GHOST_RESIZE.with(|c| c.set(gs));
+
+    update_ghost_overlay_ui(owner, start_vis, border_px, corner_d);
+    unsafe {
+        let hcur = LoadCursorW(ptr::null_mut(), cursor_for_hit_test(ht) as *const u16);
+        if !hcur.is_null() {
+            SetCursor(hcur);
+        }
+    }
+    true
+}
+
+fn cancel_ghost_resize_ui() {
+    let mut gs = GHOST_RESIZE.with(|c| c.get());
+    if !gs.active {
+        return;
+    }
+    gs.active = false;
+    gs.committing = false;
+    GHOST_RESIZE.with(|c| c.set(gs));
+    hide_ghost_overlay_ui();
+    unsafe {
+        let st = COVER_UI.with(|c| c.get());
+        if !st.cover_hwnd.is_null() && GetCapture() == st.cover_hwnd {
+            ReleaseCapture();
+        }
+        if st.cover_is_grip
+            && !st.cover_hwnd.is_null()
+            && !st.owner_hwnd.is_null()
+            && GetForegroundWindow() == st.cover_hwnd
+            && IsWindow(st.owner_hwnd) != 0
+            && IsWindowVisible(st.owner_hwnd) != 0
+            && IsIconic(st.owner_hwnd) == 0
+        {
+            SetForegroundWindow(st.owner_hwnd);
+        }
+    }
+}
+
+fn step_ghost_resize_ui(owner: HWND) {
+    let mut gs = GHOST_RESIZE.with(|c| c.get());
+    if !gs.active {
+        return;
+    }
+    if owner.is_null()
+        || unsafe { IsWindow(owner) == 0 || IsWindowVisible(owner) == 0 || IsIconic(owner) != 0 || IsZoomed(owner) != 0 }
+        || unsafe { (GetAsyncKeyState(VK_ESCAPE) as u16 & 0x8000) != 0 }
+    {
+        cancel_ghost_resize_ui();
+        return;
+    }
+    let mut cur = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut cur) == 0 } {
+        return;
+    }
+    let dx = cur.x - gs.start_pt.x;
+    let dy = cur.y - gs.start_pt.y;
+    let (vis, win) = compute_ghost_resize_rects(
+        gs.start_vis,
+        gs.ht,
+        dx,
+        dy,
+        gs.min_vis_w,
+        gs.min_vis_h,
+        gs.nc_left,
+        gs.nc_top,
+        gs.nc_right,
+        gs.extra_bottom,
+    );
+    if vis != gs.last_vis {
+        gs.last_vis = vis;
+        gs.last_win = win;
+        GHOST_RESIZE.with(|c| c.set(gs));
+        update_ghost_overlay_ui(owner, vis, gs.border_px, gs.corner_d);
+    }
+    unsafe {
+        let hcur = LoadCursorW(ptr::null_mut(), cursor_for_hit_test(gs.ht) as *const u16);
+        if !hcur.is_null() {
+            SetCursor(hcur);
+        }
+    }
+}
+
+fn commit_ghost_resize_ui(grip_hwnd: HWND, owner: HWND) {
+    let mut gs = GHOST_RESIZE.with(|c| c.get());
+    if !gs.active {
+        return;
+    }
+    // Re-sample final cursor position right before releasing capture
+    let mut cur = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut cur) != 0 } {
+        let (vis, win) = compute_ghost_resize_rects(
+            gs.start_vis,
+            gs.ht,
+            cur.x - gs.start_pt.x,
+            cur.y - gs.start_pt.y,
+            gs.min_vis_w,
+            gs.min_vis_h,
+            gs.nc_left,
+            gs.nc_top,
+            gs.nc_right,
+            gs.extra_bottom,
+        );
+        gs.last_vis = vis;
+        gs.last_win = win;
+    }
+    let changed = gs.last_vis != gs.start_vis;
+    let target_win = gs.last_win;
+
+    // Transition to Committing BEFORE ReleaseCapture so WM_CAPTURECHANGED does not cancel!
+    gs.active = false;
+    gs.committing = true;
+    GHOST_RESIZE.with(|c| c.set(gs));
+
+    hide_ghost_overlay_ui();
+    unsafe {
+        if GetCapture() == grip_hwnd {
+            ReleaseCapture();
+        }
+    }
+
+    if changed && !owner.is_null() && unsafe { IsWindow(owner) != 0 && IsIconic(owner) == 0 && IsZoomed(owner) == 0 } {
+        let w = (target_win.right - target_win.left).max(100);
+        let h = (target_win.bottom - target_win.top).max(100);
+        unsafe {
+            SetWindowPos(
+                owner,
+                ptr::null_mut(),
+                target_win.left,
+                target_win.top,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            );
+        }
+        // Immediately re-read actual post-clamp geometry, re-apply crop region, and update grip once!
+        sync_cover_ui(true);
+        if let Some(shared) = cover_shared_ref() {
+            shared.probe_requested.store(true, Ordering::Release);
+            signal_watcher_wake(shared);
+        }
+    }
+
+    if !owner.is_null() && unsafe { IsWindow(owner) != 0 && IsWindowVisible(owner) != 0 && IsIconic(owner) == 0 } {
+        unsafe { SetForegroundWindow(owner); }
+    }
+
+    let mut fin = GHOST_RESIZE.with(|c| c.get());
+    fin.committing = false;
+    GHOST_RESIZE.with(|c| c.set(fin));
+}
+
+extern "system" fn cover_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => {
             let st = COVER_UI.with(|c| c.get());
-            let ht = hit_test_cover_resize_edge(hwnd, st);
-            let idc = match ht {
-                HTBOTTOM => IDC_SIZENS,
-                HTBOTTOMLEFT => IDC_SIZENESW,
-                HTBOTTOMRIGHT => IDC_SIZENWSE,
-                HTLEFT | HTRIGHT => IDC_SIZEWE,
-                _ => IDC_ARROW,
+            if st.cover_is_grip { MA_ACTIVATE } else { MA_NOACTIVATE }
+        }
+        WM_SETCURSOR => {
+            let gs = GHOST_RESIZE.with(|c| c.get());
+            let ht = if gs.active {
+                gs.ht
+            } else {
+                let st = COVER_UI.with(|c| c.get());
+                hit_test_cover_resize_edge(hwnd, st)
             };
+            let idc = cursor_for_hit_test(ht);
             unsafe {
                 let hcur = LoadCursorW(ptr::null_mut(), idc as *const u16);
                 if !hcur.is_null() {
@@ -3156,12 +4116,36 @@ extern "system" fn cover_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
             let st = COVER_UI.with(|c| c.get());
             let owner = st.owner_hwnd;
             if !owner.is_null() {
-                let ht = hit_test_cover_resize_edge(hwnd, st);
-                if ht != HTCLIENT {
+                let (ht, start_pt) = if st.cover_is_grip {
+                    let cx = (lparam & 0xFFFF) as u16 as i16 as i32;
+                    let cy = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    let mut spt = POINT { x: cx, y: cy };
                     unsafe {
-                        let mut spt = POINT { x: 0, y: 0 };
-                        GetCursorPos(&mut spt);
-                        let lp = ((spt.x as u16 as usize) | ((spt.y as u16 as usize) << 16)) as LPARAM;
+                        GetClientRect(hwnd, &mut rc);
+                        if ClientToScreen(hwnd, &mut spt) == 0 {
+                            GetCursorPos(&mut spt);
+                        }
+                    }
+                    let scale = (st.scale_x1000 as f64) / 1000.0;
+                    (hit_test_grip_nearest_edge_in(cx, cy, rc.right, rc.bottom, st.grip_in, scale), spt)
+                } else {
+                    let mut spt = POINT { x: 0, y: 0 };
+                    unsafe { GetCursorPos(&mut spt); }
+                    (hit_test_cover_resize_edge(hwnd, st), spt)
+                };
+                if ht != HTCLIENT {
+                    let use_ghost = st.cover_is_grip
+                        && cover_shared_ref().map(|s| s.crop_ghost_resize).unwrap_or(false);
+                    if use_ghost {
+                        if begin_ghost_resize_ui(hwnd, owner, ht, start_pt) {
+                            return 0;
+                        }
+                        unsafe { SetForegroundWindow(owner); }
+                        return 0;
+                    }
+                    unsafe {
+                        let lp = ((start_pt.x as u16 as usize) | ((start_pt.y as u16 as usize) << 16)) as LPARAM;
                         ReleaseCapture();
                         SetForegroundWindow(owner);
                         PostMessageW(owner, WM_NCLBUTTONDOWN, ht as WPARAM, lp);
@@ -3172,10 +4156,52 @@ extern "system" fn cover_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
             }
             0
         }
+        WM_MOUSEMOVE => {
+            if GHOST_RESIZE.with(|c| c.get().active) {
+                let owner = COVER_UI.with(|c| c.get().owner_hwnd);
+                step_ghost_resize_ui(owner);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            if GHOST_RESIZE.with(|c| c.get().active) {
+                let owner = COVER_UI.with(|c| c.get().owner_hwnd);
+                commit_ghost_resize_ui(hwnd, owner);
+            }
+            0
+        }
         WM_RBUTTONDOWN => {
+            if GHOST_RESIZE.with(|c| c.get().active) {
+                cancel_ghost_resize_ui();
+                return 0;
+            }
             let owner = COVER_UI.with(|c| c.get().owner_hwnd);
             if !owner.is_null() {
                 unsafe { SetForegroundWindow(owner); }
+            }
+            0
+        }
+        WM_KEYDOWN => {
+            if wparam == VK_ESCAPE as WPARAM && GHOST_RESIZE.with(|c| c.get().active) {
+                cancel_ghost_resize_ui();
+            }
+            0
+        }
+        WM_CANCELMODE => {
+            cancel_ghost_resize_ui();
+            0
+        }
+        WM_CAPTURECHANGED => {
+            let gs = GHOST_RESIZE.with(|c| c.get());
+            if gs.active && !gs.committing {
+                cancel_ghost_resize_ui();
+            }
+            0
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let st = COVER_UI.with(|c| c.get());
+            if st.cover_is_grip && !st.owner_hwnd.is_null() {
+                unsafe { PostMessageW(st.owner_hwnd, msg, wparam, lparam); }
             }
             0
         }
@@ -3194,6 +4220,7 @@ extern "system" fn cover_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
             0
         }
         WM_DESTROY => {
+            cancel_ghost_resize_ui();
             let mut st = COVER_UI.with(|c| c.get());
             if st.cover_hwnd == hwnd {
                 st.cover_hwnd = ptr::null_mut();
@@ -3210,19 +4237,25 @@ extern "system" fn cover_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
                 let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                 GetClientRect(hwnd, &mut rc);
                 let st = COVER_UI.with(|c| c.get());
-                let (c_side, c_main) = if st.dark_mode {
-                    (rgb(49, 49, 49), rgb(34, 34, 34)) // KakaoTalk Dark: #313131 & #222222
+                if st.cover_is_grip {
+                    let b = CreateSolidBrush(if st.dark_mode { rgb(34, 34, 34) } else { rgb(255, 255, 255) });
+                    FillRect(hdc, &rc, b);
+                    DeleteObject(b);
                 } else {
-                    (rgb(236, 236, 237), rgb(255, 255, 255)) // KakaoTalk Light: #ECECED & #FFFFFF
-                };
-                let b_side = CreateSolidBrush(c_side);
-                let b_main = CreateSolidBrush(c_main);
-                let r_side = RECT { left: 0, top: 0, right: st.sidebar_px.min(rc.right), bottom: rc.bottom };
-                let r_main = RECT { left: r_side.right, top: 0, right: rc.right, bottom: rc.bottom };
-                FillRect(hdc, &r_side, b_side);
-                FillRect(hdc, &r_main, b_main);
-                DeleteObject(b_side);
-                DeleteObject(b_main);
+                    let (c_side, c_main) = if st.dark_mode {
+                        (rgb(49, 49, 49), rgb(34, 34, 34)) // KakaoTalk Dark: #313131 & #222222
+                    } else {
+                        (rgb(236, 236, 237), rgb(255, 255, 255)) // KakaoTalk Light: #ECECED & #FFFFFF
+                    };
+                    let b_side = CreateSolidBrush(c_side);
+                    let b_main = CreateSolidBrush(c_main);
+                    let r_side = RECT { left: 0, top: 0, right: st.sidebar_px.min(rc.right), bottom: rc.bottom };
+                    let r_main = RECT { left: r_side.right, top: 0, right: rc.right, bottom: rc.bottom };
+                    FillRect(hdc, &r_side, b_side);
+                    FillRect(hdc, &r_main, b_main);
+                    DeleteObject(b_side);
+                    DeleteObject(b_main);
+                }
                 EndPaint(hwnd, &ps);
             }
             0
@@ -3536,6 +4569,11 @@ extern "system" fn cover_win_event_cb(
         return;
     }
     if event == EVENT_OBJECT_HIDE || event == EVENT_SYSTEM_MINIMIZESTART {
+        cancel_ghost_resize_ui();
+        if st.in_movesize {
+            st.in_movesize = false;
+            COVER_UI.with(|c| c.set(st));
+        }
         if st.visible && !st.cover_hwnd.is_null() {
             let cover = st.cover_hwnd;
             st.visible = false;
@@ -3563,7 +4601,14 @@ extern "system" fn cover_win_event_cb(
             }
         }
     } else {
+        if event == EVENT_SYSTEM_MOVESIZESTART {
+            st.in_movesize = true;
+            COVER_UI.with(|c| c.set(st));
+            return;
+        }
         if event == EVENT_SYSTEM_MOVESIZEEND {
+            st.in_movesize = false;
+            COVER_UI.with(|c| c.set(st));
             if let Some(shared) = cover_shared_ref() {
                 shared.probe_requested.store(true, Ordering::Release);
                 signal_watcher_wake(shared);
@@ -3605,12 +4650,15 @@ impl CoverThreadHandle {
             exclude_from_capture: cfg.exclude_from_capture,
             prefer_child: !cfg.cover_mode.eq_ignore_ascii_case("popup"),
             block_webview2: cfg.block_webview2,
+            crop_ghost_resize: cfg.crop_ghost_resize,
             enabled: AtomicBool::new(cfg.cover_bottom_banner),
             crop_mode: AtomicBool::new(cfg.cover_mode.eq_ignore_ascii_case("crop")),
             main_curtain_active: AtomicBool::new(false),
             crop_active: AtomicBool::new(false),
-            crop_w: AtomicI32::new(0),
-            crop_visible_h: AtomicI32::new(0),
+            crop_rgn_left: AtomicI32::new(0),
+            crop_rgn_top: AtomicI32::new(0),
+            crop_rgn_right: AtomicI32::new(0),
+            crop_rgn_bottom: AtomicI32::new(0),
             crop_corner_d: AtomicI32::new(0),
             crop_border_mode: AtomicI32::new(0),
             crop_ad_collapsed: AtomicBool::new(false),
@@ -3649,6 +4697,7 @@ impl CoverThreadHandle {
             let hinst = unsafe { GetModuleHandleW(ptr::null()) };
             let ctrl_cls = to_wide("KakaoLightCtrlMsg");
             let cover_cls = to_wide("KakaoLightBannerCover");
+            let ghost_cls = to_wide("KakaoLightGhostFrame");
             unsafe {
                 let wc_ctrl = WNDCLASSEXW {
                     cb_size: std::mem::size_of::<WNDCLASSEXW>() as UINT,
@@ -3681,6 +4730,22 @@ impl CoverThreadHandle {
                     h_icon_sm: ptr::null_mut(),
                 };
                 RegisterClassExW(&wc_cover);
+
+                let wc_ghost = WNDCLASSEXW {
+                    cb_size: std::mem::size_of::<WNDCLASSEXW>() as UINT,
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfn_wnd_proc: ghost_wnd_proc,
+                    cb_cls_extra: 0,
+                    cb_wnd_extra: 0,
+                    h_instance: hinst,
+                    h_icon: ptr::null_mut(),
+                    h_cursor: ptr::null_mut(),
+                    hbr_background: ptr::null_mut(),
+                    lpsz_menu_name: ptr::null(),
+                    lpsz_class_name: ghost_cls.as_ptr(),
+                    h_icon_sm: ptr::null_mut(),
+                };
+                RegisterClassExW(&wc_ghost);
             }
 
             let ctrl_hwnd = unsafe {
@@ -3736,6 +4801,7 @@ impl CoverThreadHandle {
                 unsafe { UnhookWinEvent(hk); }
             }
             let mut st_end = COVER_UI.with(|c| c.get());
+            destroy_ghost_window_ui();
             clear_main_crop_ui(&mut st_end, &s_clone, true);
             detach_and_destroy_cover(&mut st_end);
             if !ctrl_hwnd.is_null() {
@@ -5435,11 +6501,44 @@ fn lift_main_curtain(h: HWND, cover_thread: &Option<CoverThreadHandle>) {
     }
     if let Some(ref ct) = cover_thread {
         if ct.shared.crop_active.load(Ordering::Acquire) {
-            let cw = ct.shared.crop_w.load(Ordering::Acquire);
-            let ch = ct.shared.crop_visible_h.load(Ordering::Acquire);
+            let rc = RECT {
+                left: ct.shared.crop_rgn_left.load(Ordering::Acquire),
+                top: ct.shared.crop_rgn_top.load(Ordering::Acquire),
+                right: ct.shared.crop_rgn_right.load(Ordering::Acquire),
+                bottom: ct.shared.crop_rgn_bottom.load(Ordering::Acquire),
+            };
             let cd = ct.shared.crop_corner_d.load(Ordering::Acquire);
-            if cw > 0 && ch > 0 && apply_crop_rgn(h, cw, ch, cd, 1) {
+            if rc.right > rc.left && rc.bottom > rc.top && apply_crop_rgn_rect(h, rc, cd, 1) {
                 return;
+            }
+        } else if ct.shared.enabled.load(Ordering::Acquire)
+            && ct.shared.crop_mode.load(Ordering::Acquire)
+            && ct.shared.logged_in.load(Ordering::Acquire)
+            && ct.shared.has_sidebar.load(Ordering::Acquire)
+        {
+            // First reveal after start_hidden=true: compute crop region on the fly so frame #0 has 0 ad flash!
+            let _ = ensure_dwm_frame_styles_intact(h);
+            let mut main_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if unsafe { GetWindowRect(h, &mut main_rc) != 0 } {
+                let main_w = main_rc.right - main_rc.left;
+                let main_h = main_rc.bottom - main_rc.top;
+                let dpi = {
+                    let d = unsafe { GetDpiForWindow(h) };
+                    if d > 0 { d } else { 96 }
+                };
+                let scale = dpi as f64 / 96.0;
+                if (main_w as f64 / scale) >= 340.0 && (main_h as f64 / scale) >= 480.0 {
+                    let zoomed = unsafe { IsZoomed(h) != 0 };
+                    let (nc_l, nc_t, nc_r, _nc_b, _cb_scr, cb_win, _cw) = read_client_insets_in_win(h, &main_rc);
+                    let sep_h = (scale * 1.5).round().max(1.0) as i32;
+                    let ad_crop = (ct.shared.banner_dip as f64 * scale).round() as i32 + sep_h;
+                    let _ = set_dwm_nc_rendering_disabled(h, true);
+                    if let Some((rc, cd)) = compute_crop_region_rect(main_w, main_h, nc_l, nc_t, nc_r, cb_win, ad_crop, 2, zoomed, dpi) {
+                        if apply_crop_rgn_rect(h, rc, cd, 1) {
+                            return;
+                        }
+                    }
+                }
             }
         }
     }
@@ -5626,6 +6725,11 @@ fn restore_windows_atomic(
         }
     }
     drop(main_curtain_guard);
+    if has_hidden_main {
+        if let Some(ct) = cover_thread {
+            ct.notify_sync(true);
+        }
+    }
 
     // Phase 5: Re-add taskbar tabs in a single batched COM call AFTER visual reveal!
     taskbar_set_tabs(&restored_chats, true);
@@ -6685,12 +7789,21 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
 
             if cover_enabled
                 && crop_mode
-                && !cfg.block_webview2
-                && !ct.shared.crop_ad_collapsed.load(Ordering::Acquire)
                 && new_owner != 0
+                && !ct.shared.main_curtain_active.load(Ordering::Acquire)
                 && unsafe { IsWindowVisible(new_owner as HWND) != 0 && IsIconic(new_owner as HWND) == 0 }
             {
-                need_sync = true;
+                if !cfg.block_webview2 && !ct.shared.crop_ad_collapsed.load(Ordering::Acquire) {
+                    need_sync = true;
+                } else if ct.shared.crop_active.load(Ordering::Acquire) {
+                    // Self-heal if Qt6/DWM ever reset SetWindowRgn between events (~1us GDI check)
+                    let mut cur_rgn = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    let rtype = unsafe { GetWindowRgnBox(new_owner as HWND, &mut cur_rgn) };
+                    let exp_b = ct.shared.crop_rgn_bottom.load(Ordering::Acquire);
+                    if rtype <= 1 || (exp_b > 0 && cur_rgn.bottom != exp_b) {
+                        need_sync = true;
+                    }
+                }
             }
 
             if need_sync {
@@ -6700,8 +7813,7 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                 if crop_mode {
                     let bmode = match ct.shared.crop_border_mode.load(Ordering::Acquire) {
                         1 => "dwm_margins",
-                        2 => "border_none",
-                        3 => "style_stripped",
+                        2 => "ncrp_disabled",
                         _ => "unknown",
                     };
                     log_line(
@@ -7232,5 +8344,99 @@ mod tests {
         assert!(!is_tray_rect_visible(1, &vis_rc));      // S_FALSE -> hidden
         assert!(!is_tray_rect_visible(0, &empty_rc));    // S_OK + empty rect -> not visible
         assert!(!is_tray_rect_visible(-2147467259, &vis_rc)); // E_FAIL -> not registered
+    }
+
+    #[test]
+    fn test_compute_crop_region_rect() {
+        // Real KakaoTalk 26.11 geometry at 168 DPI (175%): 773x1276 win, nc=(12,2,12,12), client_bottom_in_win=1264, banner=175+3=178
+        // Strictly clipped to client bounds so Aero Basic light non-client borders never appear on top/left/right!
+        let (rc, cd) = compute_crop_region_rect(773, 1276, 12, 2, 12, 1264, 178, 2, false, 168).unwrap();
+        assert_eq!(rc.left, 12);
+        assert_eq!(rc.top, 2);
+        assert_eq!(rc.right, 761);
+        assert_eq!(rc.bottom, 1086);
+        assert!(cd >= 16);
+
+        // Maximized: crop strictly to client area with square corners (corner_d = 0)
+        let (zrc, zcd) = compute_crop_region_rect(2584, 1424, 12, 12, 12, 1412, 178, 2, true, 168).unwrap();
+        assert_eq!(zrc.left, 12);
+        assert_eq!(zrc.top, 12);
+        assert_eq!(zrc.right, 2572);
+        assert_eq!(zrc.bottom, 1234);
+        assert_eq!(zcd, 0);
+
+        // Standard 96 DPI (100%): 440x730 win, nc=(7,1,7,7), client_bottom_in_win=723, banner=100+2=102
+        let (rc96, cd96) = compute_crop_region_rect(440, 730, 7, 1, 7, 723, 102, 2, false, 96).unwrap();
+        assert_eq!(rc96.left, 7);
+        assert_eq!(rc96.top, 1);
+        assert_eq!(rc96.right, 433);
+        assert_eq!(rc96.bottom, 621);
+        assert!(cd96 >= 10);
+    }
+
+    #[test]
+    fn test_hit_test_grip_point() {
+        // Real 168 DPI geometry: main=(2880,756,3653,2032), rgn=(12,2,761,1086)
+        let main_rc = RECT { left: 2880, top: 756, right: 3653, bottom: 2032 };
+        let rgn = RECT { left: 12, top: 2, right: 761, bottom: 1086 };
+        let scale = 1.75;
+        let (pop, inner, btn_guard) = compute_popup_grip_geometry(main_rc, rgn, scale);
+        let pw = pop.right - pop.left;
+        let ph = pop.bottom - pop.top;
+
+        // Popup covers entire outer WS_THICKFRAME border on left/right/top + below cropped bottom
+        assert!(pop.left <= main_rc.left);
+        assert!(pop.right >= main_rc.right);
+        assert!(pop.top <= main_rc.top);
+        assert!(pop.bottom > main_rc.top + rgn.bottom);
+
+        // Outer margins & inner strips hit the expected straight edges and corners
+        assert_eq!(hit_test_grip_point_in(pw / 2, ph - 3, pw, ph, inner, scale), HTBOTTOM);
+        assert_eq!(hit_test_grip_point_in(4, ph - 3, pw, ph, inner, scale), HTBOTTOMLEFT);
+        assert_eq!(hit_test_grip_point_in(pw - 4, ph - 3, pw, ph, inner, scale), HTBOTTOMRIGHT);
+        assert_eq!(hit_test_grip_point_in(4, ph / 2, pw, ph, inner, scale), HTLEFT);
+        assert_eq!(hit_test_grip_point_in(inner.left - 1, ph / 2, pw, ph, inner, scale), HTLEFT);
+        assert_eq!(hit_test_grip_point_in(pw - 4, ph / 2, pw, ph, inner, scale), HTRIGHT);
+        assert_eq!(hit_test_grip_point_in(inner.right, ph / 2, pw, ph, inner, scale), HTRIGHT);
+        assert_eq!(hit_test_grip_point_in(pw / 2, 2, pw, ph, inner, scale), HTTOP);
+        assert_eq!(hit_test_grip_point_in(4, 2, pw, ph, inner, scale), HTTOPLEFT);
+        assert_eq!(hit_test_grip_point_in(pw - 4, 2, pw, ph, inner, scale), HTTOPRIGHT);
+
+        // Interior returns HTCLIENT; nearest-edge fallback snaps boundary pixel to edge
+        assert_eq!(hit_test_grip_point_in(pw / 2, ph / 2, pw, ph, inner, scale), HTCLIENT);
+        assert_eq!(hit_test_grip_nearest_edge_in(inner.left, ph / 2, pw, ph, inner, scale), HTLEFT);
+        assert_eq!(hit_test_grip_nearest_edge_in(inner.right - 1, ph / 2, pw, ph, inner, scale), HTRIGHT);
+
+        // Top-right button guard carves out (-, [], X) inside visible client while leaving outer top/right margins active
+        let vis_t_loc = (main_rc.top + rgn.top) - pop.top;
+        let vis_r_loc = (main_rc.left + rgn.right) - pop.left;
+        assert_eq!(btn_guard.top, vis_t_loc);
+        assert_eq!(btn_guard.right, vis_r_loc);
+        assert!(btn_guard.top > 0, "outer top margin above X button stays active");
+        assert!(btn_guard.right < pw, "outer right margin beside X button stays active");
+    }
+
+    #[test]
+    fn test_compute_ghost_resize_rects() {
+        // Real 168 DPI geometry: win=(2880,756,3653,2032), vis=(2892,758,3641,1842)
+        // nc=(12,2,12), extra_bottom=2032-1842=190 (ncB 12 + ad 178)
+        let start_vis = RECT { left: 2892, top: 758, right: 3641, bottom: 1842 };
+        let (vis0, win0) = compute_ghost_resize_rects(start_vis, HTBOTTOMRIGHT, 0, 0, 630, 840, 12, 2, 12, 190);
+        assert_eq!(vis0, start_vis);
+        assert_eq!(win0, RECT { left: 2880, top: 756, right: 3653, bottom: 2032 });
+
+        // Drag bottom-right by (+40, +60): top-left fixed, bottom-right expands, extra_bottom NOT double-counted
+        let (vis1, win1) = compute_ghost_resize_rects(start_vis, HTBOTTOMRIGHT, 40, 60, 630, 840, 12, 2, 12, 190);
+        assert_eq!(vis1, RECT { left: 2892, top: 758, right: 3681, bottom: 1902 });
+        assert_eq!(win1, RECT { left: 2880, top: 756, right: 3693, bottom: 2092 });
+
+        // Drag top-left far inward past min size: bottom-right stays fixed and clamps to min_vis_w x min_vis_h
+        let (vis2, win2) = compute_ghost_resize_rects(start_vis, HTTOPLEFT, 500, 500, 630, 840, 12, 2, 12, 190);
+        assert_eq!(vis2.right, 3641);
+        assert_eq!(vis2.bottom, 1842);
+        assert_eq!(vis2.right - vis2.left, 630);
+        assert_eq!(vis2.bottom - vis2.top, 840);
+        assert_eq!(win2.right, 3653);
+        assert_eq!(win2.bottom, 2032);
     }
 }
