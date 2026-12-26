@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod heic_drop;
 mod silent_send;
 
 type HANDLE = *mut c_void;
@@ -35,7 +36,7 @@ type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
 
-const VERSION_STR: &str = "2.6.7";
+const VERSION_STR: &str = "2.7.0";
 
 const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
@@ -827,6 +828,7 @@ struct Config {
     hide_original_tray: bool,
     toggle_hotkey: String,
     silent_send_default: bool,
+    auto_convert_heic_drop: bool,
     disable_window_animations: bool,
     // Idle memory lifecycle (gentler defaults)
     idle_trim_enabled: bool,
@@ -877,6 +879,7 @@ impl Default for Config {
             hide_original_tray: true,
             toggle_hotkey: "Alt+`".to_string(),
             silent_send_default: false,
+            auto_convert_heic_drop: true,
             disable_window_animations: true,
             idle_trim_enabled: true,
             idle_trim_delay_sec: 45,
@@ -949,6 +952,7 @@ fn load_config(base_dir: &Path) -> Config {
         if let Some(v) = m.get("hide_original_tray") { cfg.hide_original_tray = v == "true"; }
         if let Some(v) = m.get("toggle_hotkey") { cfg.toggle_hotkey = v.clone(); }
         if let Some(v) = m.get("silent_send_default") { cfg.silent_send_default = v == "true"; }
+        if let Some(v) = m.get("auto_convert_heic_drop") { cfg.auto_convert_heic_drop = v == "true"; }
         if let Some(v) = m.get("disable_window_animations") { cfg.disable_window_animations = v == "true"; }
         if let Some(v) = m.get("idle_trim_enabled") { cfg.idle_trim_enabled = v == "true"; }
         if let Some(v) = m.get("idle_trim_delay_sec").and_then(|x| x.parse().ok()) { cfg.idle_trim_delay_sec = v; }
@@ -1470,6 +1474,28 @@ const HOOKED_PROTOCOLS: [&str; 3] = [
     r"Software\Classes\kakaobzm\shell\open\command",
 ];
 
+#[inline]
+fn is_kakao_shortcut_target(target_path: &str) -> bool {
+    let fname = Path::new(target_path.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    fname.eq_ignore_ascii_case("kakaotalkui.exe") || fname.eq_ignore_ascii_case("kakaotalk.exe")
+}
+
+#[inline]
+fn is_kakaolight_shortcut_target(target_path: &str) -> bool {
+    let fname = Path::new(target_path.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    fname.eq_ignore_ascii_case("kakaolight.exe")
+}
+
+fn taskbar_pinned_dir(roaming: &Path) -> PathBuf {
+    roaming.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
+}
+
 fn repair_hooks(self_exe: &Path, base_dir: &Path, kakao_root: &Path, kakao_exe: &Path) -> bool {
     let self_str = self_exe.to_string_lossy();
     let run_val = format!("\"{}\" -bystartup", self_str);
@@ -1502,6 +1528,23 @@ fn repair_hooks(self_exe: &Path, base_dir: &Path, kakao_root: &Path, kakao_exe: 
         let wv_lnk = start_dir.join("카카오톡 (WebView2 포함).lnk");
         if ensure_shortcut(&wv_lnk, &self_str, "--with-webview", &wd, &icon_path, true) {
             changed = true;
+        }
+        // Also hook pinned Taskbar shortcuts (e.g. when user pinned running KakaoTalkUI.exe to Taskbar)
+        // so clicking the pinned taskbar icon while hidden wakes KakaoTalk in <2ms!
+        let tb_dir = taskbar_pinned_dir(&roaming);
+        if let Ok(entries) = fs::read_dir(&tb_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
+                    if let Some((cur_target, cur_args)) = read_shortcut_target_args(&p) {
+                        if is_kakao_shortcut_target(&cur_target) && cur_args.trim().is_empty() {
+                            if ensure_shortcut(&p, &self_str, "", &wd, &icon_path, false) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     if let Some(prof) = env::var_os("USERPROFILE").map(PathBuf::from) {
@@ -1538,6 +1581,19 @@ fn uninstall_hooks(base_dir: &Path, kakao_root: &Path, kakao_exe: &Path) {
             }
         }
         let _ = fs::remove_file(start_dir.join("카카오톡 (WebView2 포함).lnk"));
+        let tb_dir = taskbar_pinned_dir(&roaming);
+        if let Ok(entries) = fs::read_dir(&tb_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
+                    if let Some((cur_target, cur_args)) = read_shortcut_target_args(&p) {
+                        if is_kakaolight_shortcut_target(&cur_target) && cur_args.trim().is_empty() {
+                            let _ = write_shortcut_native(&p, &k_str, "", &wd, &k_str, 0);
+                        }
+                    }
+                }
+            }
+        }
     }
     if let Some(prof) = env::var_os("USERPROFILE").map(PathBuf::from) {
         for name in ["카카오톡.lnk", "KakaoTalk.lnk"] {
@@ -4415,6 +4471,27 @@ fn is_stashed_chat_wake_match(
         && (ex & STASHED_CHAT_EX_MASK) == STASHED_CHAT_EX_MASK
 }
 
+#[inline]
+fn should_wake_stashed_chat_event(
+    event: DWORD,
+    is_tracked: bool,
+    cls: &str,
+    style: DWORD,
+    ex: DWORD,
+    is_iconic: bool,
+    in_self_transition: bool,
+) -> bool {
+    if is_stashed_chat_wake_match(is_tracked, cls, style, ex, is_iconic) {
+        return true;
+    }
+    // If a stashed chat still receives explicit foreground activation (e.g. taskbar/Alt+Tab click)
+    // while still iconic outside our own hide/restore window, wake & restore it!
+    event == EVENT_SYSTEM_FOREGROUND
+        && is_iconic
+        && !in_self_transition
+        && is_stashed_chat_wake_match(is_tracked, cls, style, ex, false)
+}
+
 extern "system" fn cover_win_event_cb(
     _hook: HWINEVENTHOOK,
     event: DWORD,
@@ -4507,13 +4584,19 @@ extern "system" fn cover_win_event_cb(
                 // real top-level Qt6 chat window invariants (QWindowIcon + WS_CAPTION).
                 // Never touch Qt6's own click-through tool/tooltip/drag-drop overlay windows
                 // which legitimately carry WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT!
-                if shared.is_tracked_stashed_hwnd(hwnd) && unsafe { IsIconic(hwnd) == 0 } {
+                if shared.is_tracked_stashed_hwnd(hwnd) {
+                    let iconic = unsafe { IsIconic(hwnd) != 0 };
+                    let in_self_transition = now <= shared.self_hiding_until_ms.load(Ordering::Acquire)
+                        || now <= shared.self_restoring_until_ms.load(Ordering::Acquire);
                     let cls = hwnd_class_name(hwnd);
                     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) as DWORD };
                     let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as DWORD };
-                    if is_stashed_chat_wake_match(true, &cls, style, ex, false) {
+                    if should_wake_stashed_chat_event(event, true, &cls, style, ex, iconic, in_self_transition) {
                         shared.unregister_stashed_hwnd(hwnd);
                         if uncloak_stashed_chat_fast(hwnd) {
+                            if iconic {
+                                unsafe { ShowWindowAsync(hwnd, SW_RESTORE); }
+                            }
                             st.last_chat_shown_ms = now;
                             st.last_chat_hwnd = hwnd;
                             COVER_UI.with(|c| c.set(st));
@@ -4951,6 +5034,7 @@ const IDM_TOGGLE_NO_ANIM: u32 = 1014;
 const IDM_AD_MODE_CROP: u32 = 1015;
 const IDM_AD_MODE_COVER: u32 = 1016;
 const IDM_AD_MODE_OFF: u32 = 1017;
+const IDM_TOGGLE_HEIC_DROP: u32 = 1018;
 const IDM_HOTKEY_CUSTOM: u32 = 1020;
 const IDM_HOTKEY_DISABLE: u32 = 1021;
 const IDM_HOTKEY_PRESET_BASE: u32 = 1100;
@@ -5811,6 +5895,7 @@ impl TrayIcon {
         cover_enabled: bool,
         crop_mode: bool,
         silent_send_default: bool,
+        auto_convert_heic_drop: bool,
         disable_window_animations: bool,
     ) -> u32 {
         unsafe {
@@ -5840,6 +5925,7 @@ impl TrayIcon {
                 if self.hotkey_spec.is_empty() { "없음" } else { &self.hotkey_spec }
             ));
             let w_silent_send = to_wide("기본 조용히 보내기");
+            let w_heic_drop = to_wide("HEIC → JPG 자동 변환 (드랍)");
             let w_no_anim = to_wide("창 애니메이션 끄기");
             let w_reload = to_wide("트레이 아이콘 새로고침");
             let w_dir = to_wide("KakaoLight 폴더 열기");
@@ -5961,6 +6047,12 @@ impl TrayIcon {
                 MF_STRING | if silent_send_default { MF_CHECKED } else { MF_UNCHECKED },
                 IDM_TOGGLE_SILENT_SEND as usize,
                 w_silent_send.as_ptr(),
+            );
+            AppendMenuW(
+                hmenu,
+                MF_STRING | if auto_convert_heic_drop { MF_CHECKED } else { MF_UNCHECKED },
+                IDM_TOGGLE_HEIC_DROP as usize,
+                w_heic_drop.as_ptr(),
             );
             AppendMenuW(
                 hmenu,
@@ -6532,7 +6624,7 @@ fn finalize_stashed_chat_after_curtain(ch: HWND, force_deactivate: bool) {
             -32000,
             0,
             0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
 }
@@ -7273,8 +7365,10 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
     let mut cover_enabled = cfg.cover_bottom_banner;
     let mut crop_mode = cfg.cover_mode.eq_ignore_ascii_case("crop");
     let mut silent_send_default = cfg.silent_send_default;
+    let mut auto_convert_heic_drop = cfg.auto_convert_heic_drop;
     let mut disable_window_animations = cfg.disable_window_animations;
     let mut silent_send: Option<silent_send::SilentSendHandle> = None;
+    let mut heic_drop: Option<heic_drop::HeicDropHandle> = None;
     let mut last_solo_suppressed = 0usize;
     let mut stashed_chats: Vec<HWND> = load_stashed_chats(base_dir, pid);
     {
@@ -7293,6 +7387,12 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                 base_dir,
                 init_scan.main_hwnd().unwrap_or(ptr::null_mut()),
             );
+        }
+        if auto_convert_heic_drop {
+            heic_drop = heic_drop::HeicDropHandle::spawn(pid, base_dir);
+            if heic_drop.is_some() {
+                log_line(base_dir, &format!("Enabled HEIC->JPG auto-convert on drop (pid={})", pid));
+            }
         }
         for h in init_scan.hidden_iconic_chats() {
             if !stashed_chats.contains(&h) {
@@ -7323,6 +7423,8 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
     let mut main_was_front = true;
     let mut skip_post_exit_monitor = false;
     let mut spawn_restart_after_exit = false;
+    let mut seen_extra_kakao_pids: Vec<DWORD> = Vec::new();
+    let mut last_main_hidden = hide_on_start;
     let watch_start = Instant::now();
 
     loop {
@@ -7344,6 +7446,8 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
             350
         } else if cover_enabled && watch_start.elapsed() < Duration::from_secs(20) {
             250
+        } else if last_main_hidden {
+            600
         } else {
             1500
         };
@@ -7462,7 +7566,7 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                             .map(|h| unsafe { IsWindowVisible(h) != 0 && IsIconic(h) == 0 })
                             .unwrap_or(false);
                         let any_shown = main_shown || (toggle_chats && !scan.visible_chats().is_empty());
-                        ti.show_context_menu(any_shown, toggle_chats, solo_chat_on_notify, minimize_to_tray, suppress_flash, hide_orig_tray, cover_enabled, crop_mode, silent_send_default, disable_window_animations)
+                        ti.show_context_menu(any_shown, toggle_chats, solo_chat_on_notify, minimize_to_tray, suppress_flash, hide_orig_tray, cover_enabled, crop_mode, silent_send_default, auto_convert_heic_drop, disable_window_animations)
                     } else {
                         0
                     };
@@ -7601,6 +7705,21 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                                 ss.stop();
                             }
                         }
+                        IDM_TOGGLE_HEIC_DROP => {
+                            auto_convert_heic_drop = !auto_convert_heic_drop;
+                            save_config_bool_field(base_dir, "auto_convert_heic_drop", auto_convert_heic_drop);
+                            if auto_convert_heic_drop {
+                                if heic_drop.is_none() {
+                                    heic_drop = heic_drop::HeicDropHandle::spawn(pid, base_dir);
+                                    if heic_drop.is_some() {
+                                        log_line(base_dir, &format!("Enabled HEIC->JPG auto-convert on drop (pid={})", pid));
+                                    }
+                                }
+                            } else if let Some(hd) = heic_drop.take() {
+                                hd.stop();
+                                log_line(base_dir, "Disabled HEIC->JPG auto-convert on drop");
+                            }
+                        }
                         IDM_TOGGLE_NO_ANIM => {
                             disable_window_animations = !disable_window_animations;
                             save_config_bool_field(base_dir, "disable_window_animations", disable_window_animations);
@@ -7629,6 +7748,9 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                             skip_post_exit_monitor = true;
                             if let Some(ss) = silent_send.take() {
                                 ss.stop();
+                            }
+                            if let Some(hd) = heic_drop.take() {
+                                hd.stop();
                             }
                             drop(tray_icon.take());
                             if let Some(ct) = cover_thread.take() {
@@ -7784,6 +7906,8 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
             Duration::from_millis(100)
         } else if watch_start.elapsed() < Duration::from_secs(20) {
             Duration::from_millis(200)
+        } else if last_main_hidden {
+            Duration::from_millis(550)
         } else {
             Duration::from_millis(1200)
         };
@@ -7794,6 +7918,54 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
 
         let scan = scan_kakao_windows(pid);
         let logged_now = is_kakao_logged_in();
+        last_main_hidden = scan
+            .main_hwnd()
+            .map(|h| unsafe { IsWindowVisible(h) == 0 || IsIconic(h) != 0 })
+            .unwrap_or(false);
+
+        // Detect external 2nd KakaoTalkUI.exe launch (e.g. clicking a pinned Taskbar icon that still
+        // points to stock KakaoTalkUI.exe while main is hidden via Win32 SW_HIDE, where Qt6's native
+        // single-instance IPC silently no-ops because QWindowPrivate::visible is still true!).
+        if watch_start.elapsed() >= Duration::from_secs(3)
+            && hwnd_pid(unsafe { GetForegroundWindow() }) != pid
+        {
+            let running_k = list_processes_by_name("kakaotalkui.exe");
+            seen_extra_kakao_pids.retain(|ep| running_k.iter().any(|(rp, _)| rp == ep));
+            let mut new_extra: Option<DWORD> = None;
+            for (rp, _) in &running_k {
+                if *rp != pid && !seen_extra_kakao_pids.contains(rp) {
+                    seen_extra_kakao_pids.push(*rp);
+                    new_extra = Some(*rp);
+                }
+            }
+            if let Some(extra_pid) = new_extra {
+                suppress_initial_show = false;
+                if let Some(ref ct) = cover_thread {
+                    ct.shared.suppress_initial_show.store(false, Ordering::Release);
+                }
+                toggle_kakao_windows(
+                    pid,
+                    base_dir,
+                    tray_hwnd_cur,
+                    true,
+                    toggle_chats,
+                    &mut stashed_chats,
+                    &mut main_was_front,
+                    &mut is_throttled,
+                    &mut hidden_since,
+                    &cover_thread,
+                );
+                last_main_hidden = false;
+                log_line(
+                    base_dir,
+                    &format!("Detected external KakaoTalkUI launch (pid={}) -> woke KakaoTalk to foreground", extra_pid),
+                );
+                if cfg.auto_repair_hooks {
+                    repair_hooks(self_exe, base_dir, kakao_root, kakao_exe);
+                    last_repair = Instant::now();
+                }
+            }
+        }
 
         // Safety net: ensure no un-minimized chat window ever stays cloaked or stale in stashed_chats
         {
@@ -7995,6 +8167,9 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
     if let Some(ss) = silent_send.take() {
         ss.stop();
     }
+    if let Some(hd) = heic_drop.take() {
+        hd.stop();
+    }
     drop(tray_icon);
     drop(reg_proto_watch);
     drop(reg_run_watch);
@@ -8070,6 +8245,25 @@ fn run_doctor(self_exe: &Path, base_dir: &Path, kakao_exe: &Path, cfg: &Config) 
             .unwrap_or_else(|| start_dir.join("카카오톡.lnk"));
         let t = read_shortcut_target_args(&main_lnk).map(|(p, a)| format!("{} {}", p, a)).unwrap_or_else(|| "<MISSING>".to_string());
         lines.push(format!("StartMenu  : {} [{}]", t.trim(), if t.to_ascii_lowercase().contains("kakaolight") { "OK" } else { miss_tag }));
+        let tb_dir = taskbar_pinned_dir(&roaming);
+        if let Ok(entries) = fs::read_dir(&tb_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
+                    if let Some((cur_target, cur_args)) = read_shortcut_target_args(&p) {
+                        if is_kakao_shortcut_target(&cur_target) || is_kakaolight_shortcut_target(&cur_target) {
+                            let full = format!("{} {}", cur_target, cur_args);
+                            lines.push(format!(
+                                "TaskBar    : {} -> {} [{}]",
+                                p.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+                                full.trim(),
+                                if is_kakaolight_shortcut_target(&cur_target) { "OK" } else { miss_tag }
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
     if let Some(prof) = env::var_os("USERPROFILE").map(PathBuf::from) {
         let desk_lnk = ["카카오톡.lnk", "KakaoTalk.lnk"]
@@ -8085,10 +8279,14 @@ fn run_doctor(self_exe: &Path, base_dir: &Path, kakao_exe: &Path, cfg: &Config) 
     let inapp = read_inapp_theme_setting().unwrap_or_else(|| "UNKNOWN".to_string());
     lines.push(format!("Theme      : talkSetting.db={} | WinDark={} | EffectiveDark={}", inapp, is_windows_dark_mode(), resolve_effective_dark_mode()));
     lines.push(format!(
-        "Config     : wv2_block={} | font={} | disable_df={} | cover={}({}) | tray={}(chats={}, start_hidden={}, solo_notify={}, min_tray={}, no_flash={}, hide_orig={}, hotkey={}, silent_send={}, no_anim={}) | idle={}s/{}s | auto_hooks={} | mi_reserve={} | mi_pod={}",
+        "Config     : wv2_block={} | font={} | disable_df={} | cover={}({}) | tray={}(chats={}, start_hidden={}, solo_notify={}, min_tray={}, no_flash={}, hide_orig={}, hotkey={}, silent_send={}, heic_drop={}, no_anim={}) | idle={}s/{}s | auto_hooks={} | mi_reserve={} | mi_pod={}",
         cfg.block_webview2, cfg.font_engine, cfg.disable_qml_distancefield, cfg.cover_bottom_banner, cfg.cover_mode,
-        cfg.tray_icon_enabled, cfg.tray_toggle_chats, cfg.start_hidden, cfg.solo_chat_on_notify, cfg.minimize_to_tray, cfg.suppress_taskbar_flash, cfg.hide_original_tray, cfg.toggle_hotkey, cfg.silent_send_default, cfg.disable_window_animations,
+        cfg.tray_icon_enabled, cfg.tray_toggle_chats, cfg.start_hidden, cfg.solo_chat_on_notify, cfg.minimize_to_tray, cfg.suppress_taskbar_flash, cfg.hide_original_tray, cfg.toggle_hotkey, cfg.silent_send_default, cfg.auto_convert_heic_drop, cfg.disable_window_animations,
         cfg.idle_trim_delay_sec, cfg.idle_trim_reapply_sec, cfg.auto_repair_hooks, cfg.mimalloc_arena_reserve, cfg.mimalloc_page_commit_on_demand
+    ));
+    lines.push(format!(
+        "HEIF Codec : {}",
+        if heic_drop::probe_heif_decoder_available() { "OK (Microsoft HEIF WIC Decoder)" } else { "MISSING (install HEIF Image Extension)" }
     ));
     let running = list_processes_by_name("kakaotalkui.exe");
     lines.push(format!("Running    : KakaoTalkUI count={}", running.len()));
@@ -8600,5 +8798,60 @@ mod tests {
             WS_EX_TOOLWINDOW,
             false,
         ));
+    }
+
+    #[test]
+    fn test_should_wake_stashed_chat_event_handles_iconic_foreground_safely() {
+        let chat_style = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU;
+        // Normal iconic LOCATIONCHANGE while stashed -> must NOT wake
+        assert!(!should_wake_stashed_chat_event(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            true,
+            "Qt6103QWindowIcon",
+            chat_style,
+            STASHED_CHAT_EX_MASK,
+            true,
+            false,
+        ));
+        // Explicit FOREGROUND activation on iconic stashed chat outside self transition -> wake!
+        assert!(should_wake_stashed_chat_event(
+            EVENT_SYSTEM_FOREGROUND,
+            true,
+            "Qt6103QWindowIcon",
+            chat_style,
+            STASHED_CHAT_EX_MASK,
+            true,
+            false,
+        ));
+        // During self-hide/self-restore transition -> must NOT double-trigger
+        assert!(!should_wake_stashed_chat_event(
+            EVENT_SYSTEM_FOREGROUND,
+            true,
+            "Qt6103QWindowIcon",
+            chat_style,
+            STASHED_CHAT_EX_MASK,
+            true,
+            true,
+        ));
+        // Untracked window -> MUST reject even on FOREGROUND
+        assert!(!should_wake_stashed_chat_event(
+            EVENT_SYSTEM_FOREGROUND,
+            false,
+            "Qt6103QWindowIcon",
+            chat_style,
+            STASHED_CHAT_EX_MASK,
+            true,
+            false,
+        ));
+    }
+
+    #[test]
+    fn test_taskbar_shortcut_target_matchers() {
+        assert!(is_kakao_shortcut_target(r"C:\Program Files (x86)\Kakao\KakaoTalk\bin\KakaoTalkUI.exe"));
+        assert!(is_kakao_shortcut_target(r"C:\Users\u\AppData\Local\Programs\Kakao\KakaoTalk\KakaoTalk.exe"));
+        assert!(!is_kakao_shortcut_target(r"C:\Users\u\AppData\Local\KakaoLight\KakaoLight.exe"));
+        assert!(!is_kakao_shortcut_target(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+        assert!(is_kakaolight_shortcut_target(r"C:\Users\u\AppData\Local\KakaoLight\KakaoLight.exe"));
+        assert!(!is_kakaolight_shortcut_target(r"C:\Program Files (x86)\Kakao\KakaoTalk\bin\KakaoTalkUI.exe"));
     }
 }
