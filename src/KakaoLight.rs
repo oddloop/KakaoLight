@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,7 +35,7 @@ type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
 
-const VERSION_STR: &str = "2.6.6";
+const VERSION_STR: &str = "2.6.7";
 
 const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
@@ -1902,6 +1902,8 @@ struct CoverShared {
     self_restoring_until_ms: AtomicU64,
     allow_main_until_ms: AtomicU64,
     woken_chat_hwnd: AtomicUsize,
+    has_stashed_chats: AtomicBool,
+    stashed_hwnds: Mutex<Vec<usize>>,
     solo_suppressed_count: AtomicUsize,
     owner_hwnd: AtomicUsize,
     logged_in: AtomicBool,
@@ -1913,6 +1915,45 @@ struct CoverShared {
     ctrl_hwnd: AtomicUsize,
     wake_event: AtomicUsize,
     ready_event: AtomicUsize,
+}
+
+impl CoverShared {
+    fn sync_stashed_hwnds(&self, list: &[HWND]) {
+        if let Ok(mut g) = self.stashed_hwnds.lock() {
+            g.clear();
+            for &h in list {
+                if !h.is_null() {
+                    let v = h as usize;
+                    if !g.contains(&v) {
+                        g.push(v);
+                    }
+                }
+            }
+            self.has_stashed_chats.store(!g.is_empty(), Ordering::Release);
+        }
+    }
+
+    fn unregister_stashed_hwnd(&self, h: HWND) -> bool {
+        if h.is_null() || !self.has_stashed_chats.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Ok(mut g) = self.stashed_hwnds.lock() {
+            let v = h as usize;
+            let before = g.len();
+            g.retain(|&x| x != v);
+            self.has_stashed_chats.store(!g.is_empty(), Ordering::Release);
+            return g.len() != before;
+        }
+        false
+    }
+
+    fn is_tracked_stashed_hwnd(&self, h: HWND) -> bool {
+        if h.is_null() || !self.has_stashed_chats.load(Ordering::Acquire) {
+            return false;
+        }
+        let v = h as usize;
+        self.stashed_hwnds.lock().map(|g| g.contains(&v)).unwrap_or(false)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -4359,6 +4400,21 @@ fn is_kakao_chat_window(hwnd: HWND, owner_hwnd: HWND) -> bool {
     }
 }
 
+#[inline]
+fn is_stashed_chat_wake_match(
+    is_tracked: bool,
+    cls: &str,
+    style: DWORD,
+    ex: DWORD,
+    is_iconic: bool,
+) -> bool {
+    is_tracked
+        && !is_iconic
+        && cls.contains("QWindowIcon")
+        && (style & WS_CAPTION) != 0
+        && (ex & STASHED_CHAT_EX_MASK) == STASHED_CHAT_EX_MASK
+}
+
 extern "system" fn cover_win_event_cb(
     _hook: HWINEVENTHOOK,
     event: DWORD,
@@ -4378,6 +4434,8 @@ extern "system" fn cover_win_event_cb(
                     apply_dwm_no_anim_if_qwindow(hwnd, true);
                 }
             }
+        } else if let Some(shared) = cover_shared_ref() {
+            shared.unregister_stashed_hwnd(hwnd);
         }
         return;
     }
@@ -4445,15 +4503,24 @@ extern "system" fn cover_win_event_cb(
                 || event == EVENT_OBJECT_SHOW
                 || event == EVENT_OBJECT_LOCATIONCHANGE;
             if is_wake_ev {
-                let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as DWORD };
-                if (ex & STASHED_CHAT_EX_MASK) == STASHED_CHAT_EX_MASK && unsafe { IsIconic(hwnd) == 0 } {
-                    if uncloak_stashed_chat_fast(hwnd) {
-                        st.last_chat_shown_ms = now;
-                        st.last_chat_hwnd = hwnd;
-                        COVER_UI.with(|c| c.set(st));
-                        if now > shared.self_restoring_until_ms.load(Ordering::Acquire) {
-                            shared.woken_chat_hwnd.store(hwnd as usize, Ordering::Release);
-                            signal_watcher_wake(shared);
+                // Only uncloak windows genuinely tracked in our stashed-chat set AND matching
+                // real top-level Qt6 chat window invariants (QWindowIcon + WS_CAPTION).
+                // Never touch Qt6's own click-through tool/tooltip/drag-drop overlay windows
+                // which legitimately carry WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT!
+                if shared.is_tracked_stashed_hwnd(hwnd) && unsafe { IsIconic(hwnd) == 0 } {
+                    let cls = hwnd_class_name(hwnd);
+                    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) as DWORD };
+                    let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as DWORD };
+                    if is_stashed_chat_wake_match(true, &cls, style, ex, false) {
+                        shared.unregister_stashed_hwnd(hwnd);
+                        if uncloak_stashed_chat_fast(hwnd) {
+                            st.last_chat_shown_ms = now;
+                            st.last_chat_hwnd = hwnd;
+                            COVER_UI.with(|c| c.set(st));
+                            if now > shared.self_restoring_until_ms.load(Ordering::Acquire) {
+                                shared.woken_chat_hwnd.store(hwnd as usize, Ordering::Release);
+                                signal_watcher_wake(shared);
+                            }
                         }
                     }
                 } else if event == EVENT_OBJECT_SHOW
@@ -4671,6 +4738,8 @@ impl CoverThreadHandle {
             self_restoring_until_ms: AtomicU64::new(0),
             allow_main_until_ms: AtomicU64::new(0),
             woken_chat_hwnd: AtomicUsize::new(0),
+            has_stashed_chats: AtomicBool::new(false),
+            stashed_hwnds: Mutex::new(Vec::new()),
             solo_suppressed_count: AtomicUsize::new(0),
             owner_hwnd: AtomicUsize::new(0),
             logged_in: AtomicBool::new(false),
@@ -6748,6 +6817,18 @@ fn save_stashed_chats(base_dir: &Path, pid: DWORD, stashed: &[HWND]) {
     let _ = fs::write(&p, out);
 }
 
+fn sync_and_save_stashed_chats(
+    base_dir: &Path,
+    pid: DWORD,
+    stashed: &[HWND],
+    cover_thread: &Option<CoverThreadHandle>,
+) {
+    if let Some(ref ct) = cover_thread {
+        ct.shared.sync_stashed_hwnds(stashed);
+    }
+    save_stashed_chats(base_dir, pid, stashed);
+}
+
 fn load_stashed_chats(base_dir: &Path, pid: DWORD) -> Vec<HWND> {
     let p = base_dir.join("stashed_chats.txt");
     let text = match fs::read_to_string(&p) {
@@ -6785,12 +6866,17 @@ fn load_stashed_chats(base_dir: &Path, pid: DWORD) -> Vec<HWND> {
     out
 }
 
-fn restore_stashed_chats_immediately(stashed_chats: &mut Vec<HWND>, base_dir: &Path, pid: DWORD) {
+fn restore_stashed_chats_immediately(
+    stashed_chats: &mut Vec<HWND>,
+    base_dir: &Path,
+    pid: DWORD,
+    cover_thread: &Option<CoverThreadHandle>,
+) {
     let targets: Vec<HWND> = stashed_chats
         .drain(..)
         .filter(|&h| is_stashed_chat_window(h) || is_cloaked_stashed_chat(h))
         .collect();
-    save_stashed_chats(base_dir, pid, stashed_chats);
+    sync_and_save_stashed_chats(base_dir, pid, stashed_chats, cover_thread);
     if targets.is_empty() {
         return;
     }
@@ -6860,7 +6946,11 @@ fn toggle_kakao_windows(
     let visible_chats = scan.visible_chats();
 
     // Prune stashed chats that were closed or already shown again (e.g. reopened via notification/chat list)
+    let prev_stashed_len = stashed_chats.len();
     stashed_chats.retain(|&h| is_stashed_chat_window(h));
+    if stashed_chats.len() != prev_stashed_len {
+        sync_and_save_stashed_chats(base_dir, pid, stashed_chats, cover_thread);
+    }
 
     let any_shown = main_shown || (toggle_chats && !visible_chats.is_empty());
 
@@ -6959,7 +7049,7 @@ fn toggle_kakao_windows(
             }
 
             *stashed_chats = new_stashed;
-            save_stashed_chats(base_dir, pid, stashed_chats);
+            sync_and_save_stashed_chats(base_dir, pid, stashed_chats, cover_thread);
 
             // Phase 3: Remove all stashed chat taskbar tabs in a single batched COM call!
             taskbar_set_tabs(&visible_chats, false);
@@ -7015,7 +7105,7 @@ fn toggle_kakao_windows(
                 .drain(..)
                 .filter(|&h| unsafe { IsWindow(h) != 0 })
                 .collect();
-            save_stashed_chats(base_dir, pid, stashed_chats);
+            sync_and_save_stashed_chats(base_dir, pid, stashed_chats, cover_thread);
             list
         } else {
             Vec::new()
@@ -7216,7 +7306,7 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                 .unwrap_or(false);
             if main_already_shown || !toggle_chats {
                 let n = stashed_chats.len();
-                restore_stashed_chats_immediately(&mut stashed_chats, base_dir, pid);
+                restore_stashed_chats_immediately(&mut stashed_chats, base_dir, pid, &cover_thread);
                 log_line(base_dir, &format!("Recovered {} orphaned stashed chat window(s) on attach", n));
             } else {
                 // Migrate any legacy SW_HIDE+iconic stashed chats in-place to wakeable cloaked-minimized state
@@ -7225,7 +7315,7 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                         hide_chat_window_qt_safe(h);
                     }
                 }
-                save_stashed_chats(base_dir, pid, &stashed_chats);
+                sync_and_save_stashed_chats(base_dir, pid, &stashed_chats, &cover_thread);
                 log_line(base_dir, &format!("Reloaded {} stashed chat window(s) across watcher restart", stashed_chats.len()));
             }
         }
@@ -7399,7 +7489,7 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                         IDM_TOGGLE_CHATS => {
                             toggle_chats = !toggle_chats;
                             if !toggle_chats {
-                                restore_stashed_chats_immediately(&mut stashed_chats, base_dir, pid);
+                                restore_stashed_chats_immediately(&mut stashed_chats, base_dir, pid, &cover_thread);
                             }
                         }
                         IDM_TOGGLE_SOLO_CHAT => {
@@ -7529,13 +7619,13 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                             let _ = Command::new("explorer.exe").arg(base_dir).spawn();
                         }
                         IDM_RESTART => {
-                            restore_stashed_chats_immediately(&mut stashed_chats, base_dir, pid);
+                            restore_stashed_chats_immediately(&mut stashed_chats, base_dir, pid, &cover_thread);
                             skip_post_exit_monitor = true;
                             spawn_restart_after_exit = true;
                             break;
                         }
                         IDM_QUIT_KAKAO => {
-                            restore_stashed_chats_immediately(&mut stashed_chats, base_dir, pid);
+                            restore_stashed_chats_immediately(&mut stashed_chats, base_dir, pid, &cover_thread);
                             skip_post_exit_monitor = true;
                             if let Some(ss) = silent_send.take() {
                                 ss.stop();
@@ -7568,78 +7658,85 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
         if let Some(ref ct) = cover_thread {
             let woken = ct.shared.woken_chat_hwnd.swap(0, Ordering::AcqRel) as HWND;
             if !woken.is_null() && unsafe { IsWindow(woken) != 0 } {
-                if is_throttled {
-                    set_eco_qos(pid, false);
-                    for wv in find_descendant_wv2_pids(pid) {
-                        set_eco_qos(wv, false);
-                    }
-                    is_throttled = false;
-                }
-                hidden_since = None;
-
-                uncloak_stashed_chat_fast(woken);
-                taskbar_set_tab(woken, true);
-                let prev_len = stashed_chats.len();
-                stashed_chats.retain(|&h| h != woken && is_stashed_chat_window(h));
-                if stashed_chats.len() != prev_len {
-                    save_stashed_chats(base_dir, pid, &stashed_chats);
-                }
-
-                if solo_chat_on_notify {
-                    // Option A (solo_chat_on_notify=ON): keep main window & other stashed chats hidden;
-                    // bring ONLY the woken chat window cleanly to foreground with focus!
-                    if unsafe { GetForegroundWindow() } != woken {
-                        bring_to_front_with_focus(tray_hwnd_cur, woken, pid);
-                    }
-                    log_line(
-                        base_dir,
-                        &format!("Woke stashed chat window on notification/open (hwnd=0x{:X}, solo=true)", woken as usize),
-                    );
+                let was_stashed = stashed_chats.contains(&woken);
+                if solo_chat_on_notify && !was_stashed {
+                    // Defense-in-depth: solo-wake path is strictly for genuinely stashed chat windows.
                 } else {
-                    // Option A (solo_chat_on_notify=OFF): restore hidden main window & other stashed chats
-                    // behind the woken chat window, keeping the clicked chat frontmost with focus!
-                    let scan_wake = scan_kakao_windows(pid);
-                    let main_h = scan_wake.main_hwnd();
-                    let main_hidden = main_h
-                        .map(|h| unsafe { IsWindowVisible(h) == 0 || IsIconic(h) != 0 })
-                        .unwrap_or(false);
-                    if main_hidden || !stashed_chats.is_empty() {
-                        let now_ms = unsafe { GetTickCount64() };
-                        ct.shared.allow_main_until_ms.store(now_ms + 2000, Ordering::Release);
-                        ct.shared.self_restoring_until_ms.store(now_ms + 700, Ordering::Release);
-                        let qt_needs_sync = ct.shared.qt_needs_sync.swap(false, Ordering::AcqRel);
+                    if is_throttled {
+                        set_eco_qos(pid, false);
+                        for wv in find_descendant_wv2_pids(pid) {
+                            set_eco_qos(wv, false);
+                        }
+                        is_throttled = false;
+                    }
+                    hidden_since = None;
 
+                    if was_stashed {
+                        uncloak_stashed_chat_fast(woken);
+                        taskbar_set_tab(woken, true);
+                    }
+                    let prev_len = stashed_chats.len();
+                    stashed_chats.retain(|&h| h != woken && is_stashed_chat_window(h));
+                    if stashed_chats.len() != prev_len {
+                        sync_and_save_stashed_chats(base_dir, pid, &stashed_chats, &cover_thread);
+                    }
+
+                    if solo_chat_on_notify {
+                        // Option A (solo_chat_on_notify=ON): keep main window & other stashed chats hidden;
+                        // bring ONLY the woken chat window cleanly to foreground with focus!
                         if unsafe { GetForegroundWindow() } != woken {
                             bring_to_front_with_focus(tray_hwnd_cur, woken, pid);
                         }
-                        let others: Vec<HWND> = stashed_chats
-                            .drain(..)
-                            .filter(|&h| h != woken && unsafe { IsWindow(h) != 0 })
-                            .collect();
-                        save_stashed_chats(base_dir, pid, &stashed_chats);
-                        let mut behind_list: Vec<(HWND, bool)> = Vec::with_capacity(others.len() + 1);
-                        for ch in others {
-                            behind_list.push((ch, false));
-                        }
-                        if let Some(mh) = main_h {
-                            if main_hidden {
-                                behind_list.push((mh, true));
-                            }
-                        }
-                        restore_windows_atomic(
-                            tray_hwnd_cur,
-                            scan_wake.qt_tray_hwnd,
-                            pid,
-                            &behind_list,
-                            woken,
-                            qt_needs_sync,
-                            &cover_thread,
-                        );
-                        ct.notify_sync(true);
                         log_line(
                             base_dir,
-                            &format!("Woke chat & restored KakaoTalk windows behind it (hwnd=0x{:X}, solo=false)", woken as usize),
+                            &format!("Woke stashed chat window on notification/open (hwnd=0x{:X}, solo=true)", woken as usize),
                         );
+                    } else {
+                        // Option A (solo_chat_on_notify=OFF): restore hidden main window & other stashed chats
+                        // behind the woken chat window, keeping the clicked chat frontmost with focus!
+                        let scan_wake = scan_kakao_windows(pid);
+                        let main_h = scan_wake.main_hwnd();
+                        let main_hidden = main_h
+                            .map(|h| unsafe { IsWindowVisible(h) == 0 || IsIconic(h) != 0 })
+                            .unwrap_or(false);
+                        if main_hidden || !stashed_chats.is_empty() {
+                            let now_ms = unsafe { GetTickCount64() };
+                            ct.shared.allow_main_until_ms.store(now_ms + 2000, Ordering::Release);
+                            ct.shared.self_restoring_until_ms.store(now_ms + 700, Ordering::Release);
+                            let qt_needs_sync = ct.shared.qt_needs_sync.swap(false, Ordering::AcqRel);
+
+                            if unsafe { GetForegroundWindow() } != woken {
+                                bring_to_front_with_focus(tray_hwnd_cur, woken, pid);
+                            }
+                            let others: Vec<HWND> = stashed_chats
+                                .drain(..)
+                                .filter(|&h| h != woken && unsafe { IsWindow(h) != 0 })
+                                .collect();
+                            sync_and_save_stashed_chats(base_dir, pid, &stashed_chats, &cover_thread);
+                            let mut behind_list: Vec<(HWND, bool)> = Vec::with_capacity(others.len() + 1);
+                            for ch in others {
+                                behind_list.push((ch, false));
+                            }
+                            if let Some(mh) = main_h {
+                                if main_hidden {
+                                    behind_list.push((mh, true));
+                                }
+                            }
+                            restore_windows_atomic(
+                                tray_hwnd_cur,
+                                scan_wake.qt_tray_hwnd,
+                                pid,
+                                &behind_list,
+                                woken,
+                                qt_needs_sync,
+                                &cover_thread,
+                            );
+                            ct.notify_sync(true);
+                            log_line(
+                                base_dir,
+                                &format!("Woke chat & restored KakaoTalk windows behind it (hwnd=0x{:X}, solo=false)", woken as usize),
+                            );
+                        }
                     }
                 }
             }
@@ -7707,16 +7804,15 @@ fn watch_kakao(pid: DWORD, cfg: &Config, self_exe: &Path, base_dir: &Path, kakao
                     return false;
                 }
                 if unsafe { IsIconic(h) == 0 && IsWindowVisible(h) != 0 } {
-                    if uncloak_stashed_chat_fast(h) {
-                        taskbar_set_tab(h, true);
-                    }
+                    let _ = uncloak_stashed_chat_fast(h);
+                    taskbar_set_tab(h, true);
                     stashed_changed = true;
                     return false;
                 }
                 true
             });
             if stashed_changed {
-                save_stashed_chats(base_dir, pid, &stashed_chats);
+                sync_and_save_stashed_chats(base_dir, pid, &stashed_chats, &cover_thread);
             }
         }
 
@@ -8438,5 +8534,71 @@ mod tests {
         assert_eq!(vis2.bottom - vis2.top, 840);
         assert_eq!(win2.right, 3653);
         assert_eq!(win2.bottom, 2032);
+    }
+
+    #[test]
+    fn test_is_stashed_chat_wake_match_rejects_qt_overlays() {
+        let chat_style = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU;
+        let overlay_style = WS_POPUP;
+        let clickthrough_tool_ex = WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE;
+
+        // Genuine tracked stashed Qt6 chat window waking from minimized -> match
+        assert!(is_stashed_chat_wake_match(
+            true,
+            "Qt6103QWindowIcon",
+            chat_style,
+            STASHED_CHAT_EX_MASK,
+            false,
+        ));
+
+        // Still minimized -> must NOT uncloak
+        assert!(!is_stashed_chat_wake_match(
+            true,
+            "Qt6103QWindowIcon",
+            chat_style,
+            STASHED_CHAT_EX_MASK,
+            true,
+        ));
+
+        // Untracked Qt6 drag-drop overlay / tooltip / toast carrying WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT -> MUST REJECT!
+        assert!(!is_stashed_chat_wake_match(
+            false,
+            "Qt6103QWindowToolSaveBits",
+            overlay_style,
+            clickthrough_tool_ex,
+            false,
+        ));
+        assert!(!is_stashed_chat_wake_match(
+            false,
+            "Qt6103QWindowIcon",
+            chat_style,
+            clickthrough_tool_ex,
+            false,
+        ));
+
+        // Even on hypothetical HWND handle-slot reuse after close: frameless / non-QWindowIcon -> MUST REJECT!
+        assert!(!is_stashed_chat_wake_match(
+            true,
+            "Qt6103QWindowToolTipSaveBits",
+            overlay_style,
+            clickthrough_tool_ex,
+            false,
+        ));
+        assert!(!is_stashed_chat_wake_match(
+            true,
+            "Qt6103QWindowIcon",
+            overlay_style,
+            clickthrough_tool_ex,
+            false,
+        ));
+
+        // Missing STASHED_CHAT_EX_MASK -> reject
+        assert!(!is_stashed_chat_wake_match(
+            true,
+            "Qt6103QWindowIcon",
+            chat_style,
+            WS_EX_TOOLWINDOW,
+            false,
+        ));
     }
 }
