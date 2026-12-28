@@ -22,6 +22,10 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
 - **작업표시줄 깜박임 차단 (`suppress_taskbar_flash`)**: `SHELLHOOK`으로 카카오톡 창의 주황색 깜박임만 선택적으로 끕니다.
 - **기본 조용히 보내기 (`silent_send_default`, 기본 OFF)**: 켜면 채팅창의 일반 `Enter` 입력과 `전송` 버튼 클릭을 외부 UI Automation으로 가로채어 팝업 깜빡임 없이(0-pixel 투명 클로킹) `전송 옵션 → 조용히 보내기`로 보냅니다. 알림을 포함해 1회 일반 전송하고 싶을 때는 **`Ctrl + Enter`** 또는 **`Shift + 전송 클릭`**으로 바로 우회할 수 있습니다(`Shift + Enter`는 기존처럼 줄바꿈 유지). (끄면 훅/UIA가 즉시 해제되어 오버헤드 0)
 - **창 애니메이션 끄기 (`disable_window_animations`, 기본 ON)**: 다른 앱의 Windows 애니메이션 설정은 건드리지 않고, 카카오톡 창에만 DWM 전환 비활성화(`DWMWA_TRANSITIONS_FORCEDISABLED`)를 적용해 토글·알림 복귀 시 작업표시줄 모션 없이 0프레임 즉반 스냅을 유지합니다.
+- **전체화면 게임 가드 (`fullscreen_game_pause`, 기본 `"auto"`)**: 독점 전체화면(Direct3D FSE) 게임 중 PC 알림 팝업으로 게임이 최소화·바탕화면 전환되거나 모바일 알림이 누락되는 문제를 무변조(Zero-Mod)로 자동 방어합니다. 트레이 우클릭 → **`전체화면 게임 가드`**에서 실시간 전환·저장할 수 있습니다.
+  - **스마트 (`"auto"`, 기본)**: Windows 공식 `SHQueryUserNotificationState()`로 **진짜 독점 전체화면(`D3D_FULL_SCREEN`)** 또는 **순정 카톡 자체 감지기가 놓친 전체화면 사각지대**(오버레이·`WS_BORDER` 등)를 감지하면 `KakaoTalkUI.exe`를 `WM_CLOSE`로 깔끔히 일시정지해 게임 튕김 0%·모바일 100% 알림 양보를 보장하고, 게임 종료 시 트레이로 조용히 자동 복귀합니다. 정상 감지되는 테두리 없는 창모드 게임이나 브라우저·영상 플레이어 전체화면에서는 카톡을 끄지 않습니다.
+  - **강력 (`"all"`)**: 브라우저·영상 플레이어·오피스를 제외한 모든 전체화면 게임(독점 + 테두리 없는 창모드)에서 자동 일시정지합니다.
+  - 보이스톡/페이스톡 통화 중이거나 로그아웃 상태에서는 절대 자동 일시정지하지 않으며, 일시정지 중에도 단축키(``Alt+` ``)·트레이 클릭·`kakaotalk://` 링크로 즉시 깨울 수 있습니다.
 - **하단 광고 제거 (`cover_bottom_banner` / `cover_mode`)**: 트레이 우클릭 → **`하단 광고 제거`**에서 재시작 없이 실시간 전환·저장할 수 있습니다.
   - **잘라내기 (`"crop"`, 기본)**: WebView2 광고 컨테이너(자식/소유 Qt 팝업, MOMENT/AdFit, Legacy/Intermediate D3D 렌더러)를 숨기고, `WS_CAPTION|WS_THICKFRAME`을 그대로 유지한 채 `DWMWA_NCRENDERING_POLICY(DWMNCRP_DISABLED)` + 클라이언트 정렬 `SetWindowRgn` + 100% 투명 액자 리사이즈 그립(owned `WS_POPUP|WS_EX_LAYERED`, `RGN_DIFF`)으로 하단 광고·유령 그림자·흰 테두리 없이 창 밑단만 깔끔하게 컷팅합니다. **고스트 윤곽선 리사이즈(`crop_ghost_resize`, 기본 ON)**로 8방향 크기 조절 드래그 중 흰 테두리·광고 번쩍임을 없애고, 창 이동·Snap Assist도 유지합니다. `block_webview2: true` 환경과 다중 창 0-pixel 커튼 복원과도 충돌 없이 동작합니다.
   - **덮기 (`"child"` / `"popup"`)**: 테마(다크/라이트)에 맞춘 `WS_CHILD` 커버로 하단 배너만 가려 창 그림자·하단 리사이즈·Snap Assist까지 모두 유지합니다.
@@ -102,6 +106,9 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
 | `toggle_hotkey` | ``"Alt+`"`` | 전역 토글 단축키 (트레이 우클릭 `단축키 변경`으로 실시간 변경·저장 가능, `""`이면 비활성화) |
 | `silent_send_default` | `false` | `true` 시 채팅창 일반 `Enter`·`전송` 클릭을 기본 `조용히 보내기`로 리다이렉트 (`Ctrl+Enter` / `Shift+전송 클릭`으로 1회 일반 전송, `Shift+Enter` 줄바꿈) |
 | `disable_window_animations` | `true` | 카카오톡 창에만 DWM 최소화·복귀·열기 애니메이션을 꺼 즉반 스냅 유지 (타 앱 영향 없음) |
+| `fullscreen_game_pause` | `"auto"` | 전체화면 게임 가드 모드: `"auto"`(독점 FSE·카톡 미감지 사각지대 시 자동 일시정지) / `"all"`(모든 전체화면 게임 일시정지) / `"off"` |
+| `fullscreen_pause_delay_sec` | `4` | 전체화면 게임 감지 후 자동 일시정지까지 연속 대기 시간(초, 스플래시·Alt+Tab 오작동 방지) |
+| `fullscreen_resume_delay_sec` | `3` | 게임 종료 후 트레이로 조용히 자동 복귀하기까지 대기 시간(초; 게임 프로세스 유지 중 짧은 Alt+Tab은 20초 유예) |
 | `start_hidden` | `true` | 로그인 상태에서 시작 시 트레이로 숨겨 기동 |
 | `solo_chat_on_notify` | `true` | 알림 클릭으로 채팅창 열 때 메인창 자동 팝업 억제 |
 | `minimize_to_tray` | `true` | 메인창 최소화 시 트레이로 숨김 |
