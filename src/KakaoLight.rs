@@ -38,7 +38,7 @@ type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
 
-const VERSION_STR: &str = "2.9.1";
+const VERSION_STR: &str = "3.0.0";
 
 const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
@@ -847,8 +847,9 @@ struct Config {
     silent_send_default: bool,
     auto_convert_heic_drop: bool,
     disable_window_animations: bool,
-    // Fullscreen game guard v2.8 ("auto" | "all" | "off")
+    // Fullscreen game guard v3.0 ("auto" [zero-kill] | "exclusive" | "off")
     fullscreen_game_pause: String,
+    fullscreen_two_point_assist: bool,
     fullscreen_pause_delay_sec: u64,
     fullscreen_resume_delay_sec: u64,
     // Sync freeze / zombie LOCO auto-recovery guard v2.9
@@ -906,6 +907,7 @@ impl Default for Config {
             auto_convert_heic_drop: true,
             disable_window_animations: true,
             fullscreen_game_pause: "auto".to_string(),
+            fullscreen_two_point_assist: true,
             fullscreen_pause_delay_sec: 4,
             fullscreen_resume_delay_sec: 3,
             sync_guard_enabled: true,
@@ -984,6 +986,7 @@ fn load_config(base_dir: &Path) -> Config {
         if let Some(v) = m.get("auto_convert_heic_drop") { cfg.auto_convert_heic_drop = v == "true"; }
         if let Some(v) = m.get("disable_window_animations") { cfg.disable_window_animations = v == "true"; }
         if let Some(v) = m.get("fullscreen_game_pause") { cfg.fullscreen_game_pause = v.clone(); }
+        if let Some(v) = m.get("fullscreen_two_point_assist") { cfg.fullscreen_two_point_assist = v == "true"; }
         if let Some(v) = m.get("fullscreen_pause_delay_sec").and_then(|x| x.parse().ok()) { cfg.fullscreen_pause_delay_sec = v; }
         if let Some(v) = m.get("fullscreen_resume_delay_sec").and_then(|x| x.parse().ok()) { cfg.fullscreen_resume_delay_sec = v; }
         if let Some(v) = m.get("sync_guard_enabled") { cfg.sync_guard_enabled = v == "true"; }
@@ -2057,6 +2060,43 @@ fn stop_existing_kakao_gracefully(base_dir: &Path) {
             }
             thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+// Strict graceful-only close for opt-in legacy ExclusivePause mode:
+// Sends WM_CLOSE ONLY to the tracked KakaoTalkUI PID and NEVER escalates to TerminateProcess.
+fn stop_tracked_kakao_wm_close_only(base_dir: &Path, target_pid: DWORD) -> bool {
+    if target_pid == 0 {
+        return false;
+    }
+    let scan = scan_kakao_windows(target_pid);
+    if scan.all_hwnds.is_empty() {
+        return false;
+    }
+    for hwnd in &scan.all_hwnds {
+        unsafe {
+            PostMessageW(*hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    let exited = unsafe {
+        let h = OpenProcess(SYNCHRONIZE, 0, target_pid);
+        if h.is_null() {
+            return false;
+        }
+        let wr = WaitForSingleObject(h, 4000);
+        CloseHandle(h);
+        wr == WAIT_OBJECT_0
+    };
+    if exited {
+        log_line(base_dir, &format!("Gracefully closed tracked KakaoTalkUI (pid={}) via WM_CLOSE", target_pid));
+        thread::sleep(Duration::from_millis(450));
+        true
+    } else {
+        log_line(
+            base_dir,
+            &format!("Tracked KakaoTalkUI (pid={}) did not exit within 4s after WM_CLOSE; aborting pause without TerminateProcess", target_pid),
+        );
+        false
     }
 }
 
@@ -5181,10 +5221,11 @@ const IDM_TOGGLE_HEIC_DROP: u32 = 1018;
 const IDM_HOTKEY_CUSTOM: u32 = 1020;
 const IDM_HOTKEY_DISABLE: u32 = 1021;
 const IDM_GAME_GUARD_AUTO: u32 = 1022;
-const IDM_GAME_GUARD_ALL: u32 = 1023;
+const IDM_GAME_GUARD_EXCLUSIVE: u32 = 1023;
 const IDM_GAME_GUARD_OFF: u32 = 1024;
 const IDM_TOGGLE_SYNC_GUARD: u32 = 1025;
 const IDM_TOGGLE_EMO_PROMO: u32 = 1026;
+const IDM_GAME_GUARD_TWO_POINT: u32 = 1027;
 const IDM_HOTKEY_PRESET_BASE: u32 = 1100;
 
 const HOTKEY_PRESETS: [&str; 12] = [
@@ -6072,6 +6113,7 @@ impl TrayIcon {
         any_shown: bool,
         game_paused: bool,
         game_pause_mode: game_guard::GamePauseMode,
+        two_point_assist_enabled: bool,
         sync_guard_enabled: bool,
         toggle_chats: bool,
         solo_chat_on_notify: bool,
@@ -6245,8 +6287,9 @@ impl TrayIcon {
             );
             let hsub_gg = CreatePopupMenu();
             if !hsub_gg.is_null() {
-                let w_gg_auto = to_wide("스마트 (독점·미감지 시 일시정지)");
-                let w_gg_all = to_wide("강력 (모든 전체화면 게임 일시정지)");
+                let w_gg_auto = to_wide("스마트 무종료 (기본 · 로그인 알림 없음)");
+                let w_gg_2px = to_wide("  └ 2px 사각지대 보정 (테두리 없는 창모드)");
+                let w_gg_excl = to_wide("독점 전체화면만 일시정지 (레거시)");
                 let w_gg_off = to_wide("사용 안 함");
                 AppendMenuW(
                     hsub_gg,
@@ -6256,11 +6299,17 @@ impl TrayIcon {
                 );
                 AppendMenuW(
                     hsub_gg,
-                    MF_STRING | if game_pause_mode == game_guard::GamePauseMode::All { MF_CHECKED } else { MF_UNCHECKED },
-                    IDM_GAME_GUARD_ALL as usize,
-                    w_gg_all.as_ptr(),
+                    MF_STRING | if two_point_assist_enabled { MF_CHECKED } else { MF_UNCHECKED },
+                    IDM_GAME_GUARD_TWO_POINT as usize,
+                    w_gg_2px.as_ptr(),
                 );
                 AppendMenuW(hsub_gg, MF_SEPARATOR, 0, ptr::null());
+                AppendMenuW(
+                    hsub_gg,
+                    MF_STRING | if game_pause_mode == game_guard::GamePauseMode::ExclusivePause { MF_CHECKED } else { MF_UNCHECKED },
+                    IDM_GAME_GUARD_EXCLUSIVE as usize,
+                    w_gg_excl.as_ptr(),
+                );
                 AppendMenuW(
                     hsub_gg,
                     MF_STRING | if game_pause_mode == game_guard::GamePauseMode::Off { MF_CHECKED } else { MF_UNCHECKED },
@@ -6268,8 +6317,8 @@ impl TrayIcon {
                     w_gg_off.as_ptr(),
                 );
                 let gg_lbl = match game_pause_mode {
-                    game_guard::GamePauseMode::Auto => "전체화면 게임 가드 (스마트)",
-                    game_guard::GamePauseMode::All => "전체화면 게임 가드 (강력)",
+                    game_guard::GamePauseMode::Auto => "전체화면 게임 가드 (무종료 스마트)",
+                    game_guard::GamePauseMode::ExclusivePause => "전체화면 게임 가드 (독점 일시정지)",
                     game_guard::GamePauseMode::Off => "전체화면 게임 가드 (꺼짐)",
                 };
                 let w_gg_lbl = to_wide(gg_lbl);
@@ -7729,9 +7778,12 @@ fn watch_kakao(
     let mut disable_window_animations = cfg.disable_window_animations;
     let mut game_guard = game_guard::GameGuardMachine::new(
         game_guard::GamePauseMode::from_str(&cfg.fullscreen_game_pause),
+        cfg.fullscreen_two_point_assist,
         cfg.fullscreen_pause_delay_sec,
         cfg.fullscreen_resume_delay_sec,
     );
+    let two_point_assist = game_guard::TwoPointAssistHandle::spawn();
+    let mut last_observed_fs_key: Option<(game_guard::GameKey, game_guard::ScanoutClass)> = None;
     let mut sync_guard = sync_guard::SyncGuardMachine::new(cfg.sync_guard_enabled);
     let mut silent_send: Option<silent_send::SilentSendHandle> = None;
     let mut heic_drop: Option<heic_drop::HeicDropHandle> = None;
@@ -7795,9 +7847,9 @@ fn watch_kakao(
     let mut pending_manual_show_until: Option<Instant> = None;
 
     macro_rules! pause_kakao_for_game {
-        ($game_pid:expr, $game_exe:expr, $reason:expr) => {{
+        ($game_key:expr, $game_exe:expr, $reason:expr) => {{
             let paused_pid = pid;
-            let now_ms = unsafe { GetTickCount64() };
+            two_point_assist.deactivate_sync();
             if paused_pid != 0 {
                 restore_stashed_chats_immediately(&mut stashed_chats, base_dir, paused_pid, &cover_thread);
                 save_stashed_chats(base_dir, paused_pid, &[]);
@@ -7812,52 +7864,59 @@ fn watch_kakao(
                     is_throttled = false;
                 }
             }
-            if let Some(ss) = silent_send.take() {
-                ss.stop();
+            // Graceful WM_CLOSE ONLY on tracked KakaoTalkUI PID (never TerminateProcess!)
+            if stop_tracked_kakao_wm_close_only(base_dir, paused_pid) {
+                if let Some(ss) = silent_send.take() {
+                    ss.stop();
+                }
+                if let Some(hd) = heic_drop.take() {
+                    hd.stop();
+                }
+                for hk in idle_hooks.drain(..) {
+                    unsafe { UnhookWinEvent(hk); }
+                }
+                if let Some(ct) = cover_thread.take() {
+                    ct.stop();
+                }
+                SHELL_HOOK_KAKAO_PID.store(0, Ordering::Release);
+                if !h_proc.is_null() {
+                    unsafe { CloseHandle(h_proc); }
+                    h_proc = ptr::null_mut();
+                }
+                pid = 0;
+                hidden_orig_tray_hwnd = ptr::null_mut();
+                hidden_since = None;
+                follow_up_probe_at = None;
+                logged_cover_mode = false;
+                seen_extra_kakao_pids.clear();
+                let g_key = $game_key;
+                let g_exe_log = $game_exe.clone();
+                game_guard.on_paused(g_key, $game_exe);
+                if let Some(ref mut ti) = tray_icon {
+                    let tip = if game_guard.paused_game_exe().is_empty() {
+                        "KakaoLight (독점 게임 중 일시정지)".to_string()
+                    } else {
+                        format!("KakaoLight (독점 게임 중 일시정지: {})", game_guard.paused_game_exe())
+                    };
+                    ti.set_tooltip(&tip);
+                }
+                trim_self();
+                log_line(
+                    base_dir,
+                    &format!(
+                        "Fullscreen game guard paused KakaoTalkUI (prev_pid={}, game={}, game_pid={}, reason={}, mode={})",
+                        paused_pid,
+                        g_exe_log,
+                        g_key.pid,
+                        $reason,
+                        game_guard.mode().as_str()
+                    ),
+                );
+            } else {
+                // Inhibit repeating failed pause attempts for this game instance
+                game_guard.on_paused($game_key, String::new());
+                game_guard.on_resumed();
             }
-            if let Some(hd) = heic_drop.take() {
-                hd.stop();
-            }
-            for hk in idle_hooks.drain(..) {
-                unsafe { UnhookWinEvent(hk); }
-            }
-            if let Some(ct) = cover_thread.take() {
-                ct.stop();
-            }
-            SHELL_HOOK_KAKAO_PID.store(0, Ordering::Release);
-            if !h_proc.is_null() {
-                unsafe { CloseHandle(h_proc); }
-                h_proc = ptr::null_mut();
-            }
-            stop_existing_kakao_gracefully(base_dir);
-            pid = 0;
-            hidden_orig_tray_hwnd = ptr::null_mut();
-            hidden_since = None;
-            follow_up_probe_at = None;
-            logged_cover_mode = false;
-            seen_extra_kakao_pids.clear();
-            let g_exe_log = $game_exe.clone();
-            game_guard.on_paused(now_ms, $game_pid, $game_exe);
-            if let Some(ref mut ti) = tray_icon {
-                let tip = if game_guard.paused_game_exe().is_empty() {
-                    "KakaoLight (게임 중 일시정지)".to_string()
-                } else {
-                    format!("KakaoLight (게임 중 일시정지: {})", game_guard.paused_game_exe())
-                };
-                ti.set_tooltip(&tip);
-            }
-            trim_self();
-            log_line(
-                base_dir,
-                &format!(
-                    "Fullscreen game guard paused KakaoTalkUI (prev_pid={}, game={}, game_pid={}, reason={}, mode={})",
-                    paused_pid,
-                    g_exe_log,
-                    $game_pid,
-                    $reason,
-                    game_guard.mode().as_str()
-                ),
-            );
         }};
     }
 
@@ -7951,9 +8010,9 @@ fn watch_kakao(
                     }
 
                     if ext_pid_opt.is_some() {
-                        game_guard.on_external_kakao(now_ms);
+                        game_guard.on_external_kakao();
                     } else {
-                        game_guard.on_resumed(now_ms, $show_window);
+                        game_guard.on_resumed();
                     }
                     pid_watcher.reset();
                     sync_guard.on_kakao_restarted(now_ms, false);
@@ -8140,7 +8199,7 @@ fn watch_kakao(
         let net_addr_idx = net_watch.as_ref().and_then(|w| w.addr_handle()).map(|h| { let i = wait_handles.len() as DWORD; wait_handles.push(h); i });
 
         let timeout_ms: DWORD = if game_guard.is_paused() || game_guard.has_pending_transition() {
-            500
+            300
         } else if suppress_initial_show {
             100
         } else if follow_up_probe_at.is_some() || emo_promo_followup_at.is_some() {
@@ -8262,6 +8321,11 @@ fn watch_kakao(
                     }
                 }
                 TRAY_ACTION_SHOW_FORCE => {
+                    if two_point_assist.is_active() || game_guard.is_assist_active() {
+                        two_point_assist.deactivate_sync();
+                        game_guard.on_assist_released(unsafe { GetTickCount64() }, false);
+                        if let Some(ref mut ti) = tray_icon { ti.set_tooltip("KakaoLight"); }
+                    }
                     if game_guard.is_paused() {
                         resume_kakao_from_pause!(true, None, "manual_show_force");
                     } else {
@@ -8285,6 +8349,11 @@ fn watch_kakao(
                     last_tray_toggle = Instant::now();
                 }
                 TRAY_ACTION_HOTKEY => {
+                    if two_point_assist.is_active() || game_guard.is_assist_active() {
+                        two_point_assist.deactivate_sync();
+                        game_guard.on_assist_released(unsafe { GetTickCount64() }, false);
+                        if let Some(ref mut ti) = tray_icon { ti.set_tooltip("KakaoLight"); }
+                    }
                     if game_guard.is_paused() {
                         resume_kakao_from_pause!(true, None, "manual_hotkey");
                     } else {
@@ -8309,6 +8378,11 @@ fn watch_kakao(
                 }
                 TRAY_ACTION_TOGGLE => {
                     if last_tray_toggle.elapsed() >= Duration::from_millis(150) {
+                        if two_point_assist.is_active() || game_guard.is_assist_active() {
+                            two_point_assist.deactivate_sync();
+                            game_guard.on_assist_released(unsafe { GetTickCount64() }, false);
+                            if let Some(ref mut ti) = tray_icon { ti.set_tooltip("KakaoLight"); }
+                        }
                         if game_guard.is_paused() {
                             resume_kakao_from_pause!(true, None, "manual_tray_click");
                         } else {
@@ -8348,6 +8422,7 @@ fn watch_kakao(
                             any_shown,
                             game_guard.is_paused(),
                             game_guard.mode(),
+                            game_guard.two_point_assist_enabled(),
                             sync_guard.is_enabled(),
                             toggle_chats,
                             solo_chat_on_notify,
@@ -8366,6 +8441,11 @@ fn watch_kakao(
                     };
                     match cmd {
                         IDM_TOGGLE => {
+                            if two_point_assist.is_active() || game_guard.is_assist_active() {
+                                two_point_assist.deactivate_sync();
+                                game_guard.on_assist_released(unsafe { GetTickCount64() }, false);
+                                if let Some(ref mut ti) = tray_icon { ti.set_tooltip("KakaoLight"); }
+                            }
                             if game_guard.is_paused() {
                                 resume_kakao_from_pause!(true, None, "manual_menu_resume");
                             } else {
@@ -8493,18 +8573,36 @@ fn watch_kakao(
                                 }
                             }
                         }
-                        IDM_GAME_GUARD_AUTO | IDM_GAME_GUARD_ALL | IDM_GAME_GUARD_OFF => {
+                        IDM_GAME_GUARD_AUTO | IDM_GAME_GUARD_EXCLUSIVE | IDM_GAME_GUARD_OFF => {
                             let new_mode = match cmd {
-                                IDM_GAME_GUARD_ALL => game_guard::GamePauseMode::All,
+                                IDM_GAME_GUARD_EXCLUSIVE => game_guard::GamePauseMode::ExclusivePause,
                                 IDM_GAME_GUARD_OFF => game_guard::GamePauseMode::Off,
                                 _ => game_guard::GamePauseMode::Auto,
                             };
+                            if new_mode != game_guard::GamePauseMode::Auto
+                                && (two_point_assist.is_active() || game_guard.is_assist_active())
+                            {
+                                two_point_assist.deactivate_sync();
+                                game_guard.on_assist_released(unsafe { GetTickCount64() }, false);
+                                if let Some(ref mut ti) = tray_icon { ti.set_tooltip("KakaoLight"); }
+                            }
                             game_guard.set_mode(new_mode);
                             save_config_string_field(base_dir, "fullscreen_game_pause", new_mode.as_str());
                             log_line(base_dir, &format!("Changed fullscreen game guard mode -> {}", new_mode.as_str()));
-                            if new_mode == game_guard::GamePauseMode::Off && game_guard.is_paused() {
-                                resume_kakao_from_pause!(false, None, "guard_disabled_menu");
+                            if new_mode != game_guard::GamePauseMode::ExclusivePause && game_guard.is_paused() {
+                                resume_kakao_from_pause!(false, None, "guard_mode_changed_menu");
                             }
+                        }
+                        IDM_GAME_GUARD_TWO_POINT => {
+                            let next = !game_guard.two_point_assist_enabled();
+                            if !next && (two_point_assist.is_active() || game_guard.is_assist_active()) {
+                                two_point_assist.deactivate_sync();
+                                game_guard.on_assist_released(unsafe { GetTickCount64() }, false);
+                                if let Some(ref mut ti) = tray_icon { ti.set_tooltip("KakaoLight"); }
+                            }
+                            game_guard.set_two_point_assist_enabled(next);
+                            save_config_bool_field(base_dir, "fullscreen_two_point_assist", next);
+                            log_line(base_dir, &format!("Changed fullscreen 2px blindspot assist -> {}", next));
                         }
                         IDM_TOGGLE_SILENT_SEND => {
                             silent_send_default = !silent_send_default;
@@ -8630,13 +8728,15 @@ fn watch_kakao(
             }
         }
 
-        // Fullscreen Game Guard evaluation (runs both while active and while game-paused!)
+        // Fullscreen Game Guard v3.0 evaluation (kernel D3DKMT + zero-kill 2px borderless blindspot assist)
         let guard_interval = if game_guard.is_paused() || game_guard.has_pending_transition() {
-            Duration::from_millis(450)
+            Duration::from_millis(300)
         } else {
             Duration::from_millis(950)
         };
-        if (game_guard.is_paused() || game_guard.mode() != game_guard::GamePauseMode::Off)
+        if (game_guard.is_paused()
+            || game_guard.is_assist_active()
+            || game_guard.mode() != game_guard::GamePauseMode::Off)
             && last_guard_check.elapsed() >= guard_interval
         {
             last_guard_check = Instant::now();
@@ -8647,21 +8747,121 @@ fn watch_kakao(
                     resume_kakao_from_pause!(true, Some(ep), "external_launch_while_paused");
                 } else {
                     let now_ms = unsafe { GetTickCount64() };
-                    let sample = game_guard::probe_fullscreen_env(0, self_pid);
-                    let game_alive = game_guard::is_process_alive(game_guard.paused_game_pid());
+                    let sample = game_guard::probe_fullscreen_env(0, self_pid, ptr::null_mut());
+                    let game_alive = game_guard::is_process_instance_alive(
+                        game_guard.paused_game_pid(),
+                        game_guard.paused_game_created_ft(),
+                    );
                     if let game_guard::GuardAction::ResumeKakao { show_window, reason } =
-                        game_guard.step(now_ms, &sample, game_alive)
+                        game_guard.step(now_ms, &sample, game_alive, false, false)
                     {
                         resume_kakao_from_pause!(show_window, None, reason);
                     }
                 }
             } else if pid != 0 {
                 let now_ms = unsafe { GetTickCount64() };
-                let sample = game_guard::probe_fullscreen_env(pid, self_pid);
-                if let game_guard::GuardAction::PauseKakao { game_pid, game_exe, reason } =
-                    game_guard.step(now_ms, &sample, false)
+                let assist_hwnd = two_point_assist.active_hwnd();
+                let was_assist_state = game_guard.is_assist_active();
+                let assist_running = two_point_assist.is_active();
+                let assist_aborted = two_point_assist.take_aborted_flag();
+                let sample = game_guard::probe_fullscreen_env(pid, self_pid, assist_hwnd);
+
+                // Log kernel-confirmed FSE/FSO transitions once per (GameKey, ScanoutClass) for diagnostics
+                if sample.coherent
+                    && !sample.fg_is_kakao_or_self
+                    && !game_guard::is_excluded_non_game_exe(&sample.fg_exe)
+                    && matches!(
+                        sample.scanout,
+                        game_guard::ScanoutClass::Exclusive | game_guard::ScanoutClass::Emulated
+                    )
                 {
-                    pause_kakao_for_game!(game_pid, game_exe, reason);
+                    let obs = (sample.game_key(), sample.scanout);
+                    if last_observed_fs_key != Some(obs) {
+                        last_observed_fs_key = Some(obs);
+                        log_line(
+                            base_dir,
+                            &format!(
+                                "Fullscreen game guard observed {} (game={}, pid={}, kmt_owner={:?}, quns={:?}, stock_sees={}; zero-kill/no-overlay)",
+                                sample.scanout.as_str(),
+                                sample.fg_exe,
+                                sample.fg_pid,
+                                sample.kmt_owner,
+                                sample.quns,
+                                sample.kakao_sees_fs
+                            ),
+                        );
+                    }
+                } else if !sample.fg_covers_monitor {
+                    last_observed_fs_key = None;
+                }
+
+                let act = game_guard.step(now_ms, &sample, false, assist_running, assist_aborted);
+                if was_assist_state && !game_guard.is_assist_active() {
+                    if let Some(ref mut ti) = tray_icon {
+                        ti.set_tooltip("KakaoLight");
+                    }
+                    log_line(
+                        base_dir,
+                        &format!(
+                            "Fullscreen game guard 2px assist self-released by watchdog (occluded={})",
+                            assist_aborted
+                        ),
+                    );
+                }
+
+                match act {
+                    game_guard::GuardAction::ActivateAssist {
+                        key,
+                        game_exe,
+                        monitor_rc,
+                        reason,
+                    } => {
+                        if two_point_assist.activate(monitor_rc, key.pid, key.hwnd) {
+                            let tip_exe = game_exe.clone();
+                            game_guard.on_assist_activated(key, game_exe);
+                            if let Some(ref mut ti) = tray_icon {
+                                ti.set_tooltip(&format!("KakaoLight (무종료 게임 보정: {})", tip_exe));
+                            }
+                            log_line(
+                                base_dir,
+                                &format!(
+                                    "Fullscreen game guard activated 2px zero-kill assist (game={}, pid={}, kmt_owner={:?}, quns={:?}, reason={})",
+                                    tip_exe, key.pid, sample.kmt_owner, sample.quns, reason
+                                ),
+                            );
+                        } else {
+                            game_guard.on_assist_failed(now_ms, key);
+                            log_line(
+                                base_dir,
+                                &format!(
+                                    "Fullscreen game guard 2px assist skipped/aborted during activation (game={}, pid={})",
+                                    game_exe, key.pid
+                                ),
+                            );
+                        }
+                    }
+                    game_guard::GuardAction::ReleaseAssist { reason } => {
+                        let prev_exe = game_guard.active_assist_exe().to_string();
+                        two_point_assist.deactivate_sync();
+                        game_guard.on_assist_released(now_ms, reason == "assist_occluded");
+                        if let Some(ref mut ti) = tray_icon {
+                            ti.set_tooltip("KakaoLight");
+                        }
+                        log_line(
+                            base_dir,
+                            &format!(
+                                "Fullscreen game guard released 2px zero-kill assist (game={}, reason={})",
+                                prev_exe, reason
+                            ),
+                        );
+                    }
+                    game_guard::GuardAction::PauseKakao { key, game_exe, reason } => {
+                        pause_kakao_for_game!(key, game_exe, reason);
+                    }
+                    game_guard::GuardAction::ResumeKakao { show_window, reason } => {
+                        resume_kakao_from_pause!(show_window, None, reason);
+                    }
+                    game_guard::GuardAction::None => {}
                 }
             }
         }
@@ -9293,18 +9493,24 @@ fn run_doctor(self_exe: &Path, base_dir: &Path, kakao_exe: &Path, cfg: &Config) 
     let inapp = read_inapp_theme_setting().unwrap_or_else(|| "UNKNOWN".to_string());
     lines.push(format!("Theme      : talkSetting.db={} | WinDark={} | EffectiveDark={}", inapp, is_windows_dark_mode(), resolve_effective_dark_mode()));
     lines.push(format!(
-        "Config     : wv2_block={} | font={} | disable_df={} | cover={}({}) | emo_promo={} | tray={}(chats={}, start_hidden={}, solo_notify={}, min_tray={}, no_flash={}, hide_orig={}, hotkey={}, silent_send={}, heic_drop={}, no_anim={}) | game_guard={}({}s/{}s) | sync_guard={} | idle={}s/{}s | auto_hooks={} | mi_reserve={} | mi_pod={}",
+        "Config     : wv2_block={} | font={} | disable_df={} | cover={}({}) | emo_promo={} | tray={}(chats={}, start_hidden={}, solo_notify={}, min_tray={}, no_flash={}, hide_orig={}, hotkey={}, silent_send={}, heic_drop={}, no_anim={}) | game_guard={}(2px_assist={}, {}s/{}s) | sync_guard={} | idle={}s/{}s | auto_hooks={} | mi_reserve={} | mi_pod={}",
         cfg.block_webview2, cfg.font_engine, cfg.disable_qml_distancefield, cfg.cover_bottom_banner, cfg.cover_mode, cfg.dismiss_emoticon_promo,
         cfg.tray_icon_enabled, cfg.tray_toggle_chats, cfg.start_hidden, cfg.solo_chat_on_notify, cfg.minimize_to_tray, cfg.suppress_taskbar_flash, cfg.hide_original_tray, cfg.toggle_hotkey, cfg.silent_send_default, cfg.auto_convert_heic_drop, cfg.disable_window_animations,
-        cfg.fullscreen_game_pause, cfg.fullscreen_pause_delay_sec, cfg.fullscreen_resume_delay_sec,
+        cfg.fullscreen_game_pause, cfg.fullscreen_two_point_assist, cfg.fullscreen_pause_delay_sec, cfg.fullscreen_resume_delay_sec,
         cfg.sync_guard_enabled,
         cfg.idle_trim_delay_sec, cfg.idle_trim_reapply_sec, cfg.auto_repair_hooks, cfg.mimalloc_arena_reserve, cfg.mimalloc_page_commit_on_demand
     ));
     let cur_quns = game_guard::query_user_notification_state();
+    let gg_sample = game_guard::probe_fullscreen_env(0, unsafe { GetCurrentProcessId() }, ptr::null_mut());
     lines.push(format!(
-        "Game Guard : QUNS={} ({}) | kakao_sees_fs={}",
+        "Game Guard : D3DKMT={} | QUNS={} ({}) | scanout={} (owner={:?}, global={}, matched={}) | kakao_sees_fs={}",
+        if game_guard::is_d3dkmt_available() { "OK" } else { "UNAVAILABLE" },
         cur_quns,
         game_guard::quns_name(cur_quns),
+        gg_sample.scanout.as_str(),
+        gg_sample.kmt_owner,
+        gg_sample.kmt_any_exclusive,
+        gg_sample.kmt_output_matched,
         game_guard::check_kakao_sees_fullscreen()
     ));
     let net_diag = sync_guard::probe_network_env();

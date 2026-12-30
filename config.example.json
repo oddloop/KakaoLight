@@ -40,6 +40,7 @@
   "auto_convert_heic_drop": true,
   "disable_window_animations": true,
   "fullscreen_game_pause": "auto",
+  "fullscreen_two_point_assist": true,
   "fullscreen_pause_delay_sec": 4,
   "fullscreen_resume_delay_sec": 3,
   "sync_guard_enabled": true,

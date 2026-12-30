@@ -22,10 +22,12 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
 - **작업표시줄 깜박임 차단 (`suppress_taskbar_flash`)**: `SHELLHOOK`으로 카카오톡 창의 주황색 깜박임만 선택적으로 끕니다.
 - **기본 조용히 보내기 (`silent_send_default`, 기본 OFF)**: 켜면 채팅창의 일반 `Enter` 입력과 `전송` 버튼 클릭을 외부 UI Automation으로 가로채어 팝업 깜빡임 없이(0-pixel 투명 클로킹) `전송 옵션 → 조용히 보내기`로 보냅니다. 알림을 포함해 1회 일반 전송하고 싶을 때는 **`Ctrl + Enter`** 또는 **`Shift + 전송 클릭`**으로 바로 우회할 수 있습니다(`Shift + Enter`는 기존처럼 줄바꿈 유지). (끄면 훅/UIA가 즉시 해제되어 오버헤드 0)
 - **창 애니메이션 끄기 (`disable_window_animations`, 기본 ON)**: 다른 앱의 Windows 애니메이션 설정은 건드리지 않고, 카카오톡 창에만 DWM 전환 비활성화(`DWMWA_TRANSITIONS_FORCEDISABLED`)를 적용해 토글·알림 복귀 시 작업표시줄 모션 없이 0프레임 즉반 스냅을 유지합니다.
-- **전체화면 게임 가드 (`fullscreen_game_pause`, 기본 `"auto"`)**: 독점 전체화면(Direct3D FSE) 게임 중 PC 알림 팝업으로 게임이 최소화·바탕화면 전환되거나 모바일 알림이 누락되는 문제를 무변조(Zero-Mod)로 자동 방어합니다. 트레이 우클릭 → **`전체화면 게임 가드`**에서 실시간 전환·저장할 수 있습니다.
-  - **스마트 (`"auto"`, 기본)**: Windows 공식 `SHQueryUserNotificationState()`로 **진짜 독점 전체화면(`D3D_FULL_SCREEN`)** 또는 **순정 카톡 자체 감지기가 놓친 전체화면 사각지대**(오버레이·`WS_BORDER` 등)를 감지하면 `KakaoTalkUI.exe`를 `WM_CLOSE`로 깔끔히 일시정지해 게임 튕김 0%·모바일 100% 알림 양보를 보장하고, 게임 종료 시 트레이로 조용히 자동 복귀합니다. 정상 감지되는 테두리 없는 창모드 게임이나 브라우저·영상 플레이어 전체화면에서는 카톡을 끄지 않습니다.
-  - **강력 (`"all"`)**: 브라우저·영상 플레이어·오피스를 제외한 모든 전체화면 게임(독점 + 테두리 없는 창모드)에서 자동 일시정지합니다.
-  - 보이스톡/페이스톡 통화 중이거나 로그아웃 상태에서는 절대 자동 일시정지하지 않으며, 일시정지 중에도 단축키(``Alt+` ``)·트레이 클릭·`kakaotalk://` 링크로 즉시 깨울 수 있습니다.
+- **전체화면 게임 가드 v3.0 (`fullscreen_game_pause`, 기본 `"auto"` — 무종료 스마트)**: `gdi32.dll`의 Windows 커널 API(`D3DKMTQueryVidPnExclusiveOwnership`, `D3DKMTOpenAdapterFromGdiDisplayName`, `D3DKMTCheckExclusiveOwnership`)로 **진짜 물리 독점 풀스크린(`owner 2|3`)**, **Windows 11 FSO 에뮬레이션(`owner 4`)**, **테두리 없는 창모드(`owner 0|1`)**를 커널 수준에서 정확히 구분합니다. 트레이 우클릭 → **`전체화면 게임 가드`**에서 실시간 전환·저장할 수 있습니다.
+  - **스마트 무종료 (`"auto"`, 기본)**: **`KakaoTalkUI.exe`를 절대 종료·로그아웃하지 않습니다** (PC 자동 로그인 모바일 알림 0, `Alt+Tab` 0ms 즉반, 재기동 지연 0).
+    - **물리 독점(FSE) 및 FSO 에뮬레이션(`owner 2|3|4`, `QUNS=3`)**: 어떠한 최상단 창도 띄우지 않아 `DXGI_STATUS_OCCLUDED` 게임 튕김을 원천 차단하고, 순정 카카오톡의 네이티브 전체화면 감지(`SETST st=2`)에 위임합니다. *(카카오톡 **설정 → 알림 → 전체화면에서 알림 받기** 해제를 권장합니다.)*
+    - **테두리 없는 창모드 사각지대 보정 (`fullscreen_two_point_assist`, 기본 ON)**: 자동 숨김 작업표시줄 2px 띠·`WS_BORDER`·코너 오버레이 때문에 순정 카톡이 놓친 테두리 없는 창모드 게임(`owner 0|1`, `QUNS!=3`)에서만 `WS_EX_NOREDIRECTIONBITMAP` 무렌더링 **2픽셀 리전 헬퍼**를 띄워 무종료로 네이티브 자리비움(`pcActive=0`, `SETST st=2`)을 유도합니다. PresentMon ETW 실측 기준 `Hardware Composed: Independent Flip`(VRR/DirectFlip)을 유지하며, 포그라운드 이탈·단축키/트레이 호출·커서 코너 근접(48px)·FSE/FSO 전환·오버레이 가림 시 즉시 해제됩니다.
+  - **독점 전체화면만 일시정지 (`"exclusive"`, 선택 레거시)**: 커널 확인 물리 독점 FSE(`owner 2|3`)이면서 순정 카톡도 놓친 사각지대에 한해 게임 프로세스당 1회 `WM_CLOSE` 정상 종료(`TerminateProcess` 미사용) 후 실제 게임 종료 시에만 복귀합니다. (테두리 없는 창모드·FSO는 절대 종료하지 않으며, 짧은 `Alt+Tab` 재실행 루프가 없습니다.)
+  - 브라우저·영상 플레이어·터미널·IDE·오피스·보이스톡/페이스톡 통화 중·로그아웃 상태에서는 절대 개입하지 않습니다.
 - **동기화 먹통 자동 복구 (`sync_guard_enabled`, 기본 ON)**: 절전 복귀·잠금 해제·Wi-Fi↔이더넷 경로 전환 등으로 카카오톡 UI는 살아 있는데 실시간 채팅(LOCO)만 좀비 소켓 상태로 멈추는 현상을 무변조(Zero-Mod)로 자동 감지·복구합니다.
   - Windows `NotifyRouteChange`·`NotifyAddrChange`·`WM_POWERBROADCAST`·`WM_WTSSESSION_CHANGE` 이벤트 수신 시 유휴 `EcoQoS`를 즉시 해제해 카톡 자체 재연결을 우선 보장합니다.
   - 그럼에도 ① `"대화내용을 불러오는 중 입니다."` 토스트가 15초 이상 고착되거나, ② 끊긴 로컬 IP에 묶인 좀비 TCP 소켓이 25초 이상 유지되거나, ③ 온라인 로그인 상태에서 LOCO 소켓이 60초 이상 끊기거나, ④ 네트워크 전환·절전 복귀 후 35초가 지나도 이전 LOCO 소켓이 갱신되지 않으면(백그라운드 대기 후) `WM_CLOSE` WAL-안전 재시작으로 자동 복구합니다.
@@ -112,9 +114,10 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
 | `toggle_hotkey` | ``"Alt+`"`` | 전역 토글 단축키 (트레이 우클릭 `단축키 변경`으로 실시간 변경·저장 가능, `""`이면 비활성화) |
 | `silent_send_default` | `false` | `true` 시 채팅창 일반 `Enter`·`전송` 클릭을 기본 `조용히 보내기`로 리다이렉트 (`Ctrl+Enter` / `Shift+전송 클릭`으로 1회 일반 전송, `Shift+Enter` 줄바꿈) |
 | `disable_window_animations` | `true` | 카카오톡 창에만 DWM 최소화·복귀·열기 애니메이션을 꺼 즉반 스냅 유지 (타 앱 영향 없음) |
-| `fullscreen_game_pause` | `"auto"` | 전체화면 게임 가드 모드: `"auto"`(독점 FSE·카톡 미감지 사각지대 시 자동 일시정지) / `"all"`(모든 전체화면 게임 일시정지) / `"off"` |
-| `fullscreen_pause_delay_sec` | `4` | 전체화면 게임 감지 후 자동 일시정지까지 연속 대기 시간(초, 스플래시·Alt+Tab 오작동 방지) |
-| `fullscreen_resume_delay_sec` | `3` | 게임 종료 후 트레이로 조용히 자동 복귀하기까지 대기 시간(초; 게임 프로세스 유지 중 짧은 Alt+Tab은 20초 유예) |
+| `fullscreen_game_pause` | `"auto"` | 전체화면 게임 가드 모드: `"auto"`(무종료 스마트 — 커널 D3DKMT 구분, FSE/FSO 무오버레이, 테두리 없는 창모드 사각지대 2px 무종료 보정) / `"exclusive"`(선택: 물리 독점 FSE 사각지대만 1회 `WM_CLOSE` 일시정지) / `"off"` |
+| `fullscreen_two_point_assist` | `true` | `"auto"` 모드에서 테두리 없는 창모드(`KMT owner 0/1`) 사각지대 발생 시 `WS_EX_NOREDIRECTIONBITMAP` 2픽셀 무종료 보정 사용 (`false` 시 순수 관찰) |
+| `fullscreen_pause_delay_sec` | `4` | `"exclusive"` 모드에서 물리 독점 FSE 사각지대 감지 후 일시정지까지 연속 대기 시간(초) |
+| `fullscreen_resume_delay_sec` | `3` | `"exclusive"` 모드에서 게임 프로세스 종료 후 트레이로 조용히 자동 복귀하기까지 대기 시간(초) |
 | `sync_guard_enabled` | `true` | 절전 복귀·네트워크 전환·무한 `"대화내용을 불러오는 중"` 고착 시 좀비 LOCO 동기화를 자동 감지해 WAL-안전 복구 |
 | `start_hidden` | `true` | 로그인 상태에서 시작 시 트레이로 숨겨 기동 |
 | `solo_chat_on_notify` | `true` | 알림 클릭으로 채팅창 열 때 메인창 자동 팝업 억제 |

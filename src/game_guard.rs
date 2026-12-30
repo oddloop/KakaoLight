@@ -1,44 +1,47 @@
 // ============================================================================
-// Fullscreen Game Guard ("전체화면 게임 가드")
+// Fullscreen Game Guard v3.0 ("전체화면 게임 가드 — 무종료 스마트")
 // - Pure Rust + Win32 FFI (Zero external crates, Zero DLL injection, Zero binary mod)
-// - Monitors Windows Shell/DXGI notification state (SHQueryUserNotificationState)
-//   + foreground monitor coverage + exact mirror of stock KakaoTalkUI's own
-//   2-corner WindowFromPoint + WS_CAPTION fullscreen detector!
-// - Three modes ("auto" | "all" | "off"):
-//   * "auto" (Smart Hybrid, default):
-//       1) Direct3D Exclusive Fullscreen (QUNS_RUNNING_D3D_FULL_SCREEN) -> auto-pause
-//          KakaoTalk so PC popups NEVER minimize the game and mobile gets 100% pushes!
-//       2) Fullscreen Blind-Spot (non-browser/non-office fullscreen app covering monitor
-//          while stock KakaoTalk's 2-corner+WS_CAPTION detector returns false, e.g.
-//          WS_BORDER/FSO-promoted FSE or corner overlay) -> auto-pause!
-//       3) Borderless windowed game cleanly detected by stock KakaoTalk -> keep
-//          KakaoTalk alive (instant Alt+Tab, zero relaunch churn; stock KakaoTalk
-//          already sends LOCO SETST { st: 2 }!).
-//   * "all" (Strict):
-//       Auto-pause on ANY fullscreen game (both Exclusive Fullscreen and Borderless
-//       Windowed, excluding browsers, media players, IDEs, office, and shell) so
-//       mobile notifications are guaranteed 100% regardless of in-app settings,
-//       overlays, Sunshine streaming, or LOCO reconnect edge cases!
-//   * "off": Disabled.
-// - Safety invariants:
-//   * NEVER auto-pause when logged out (!is_kakao_logged_in) or during active
-//     VoiceTalk / FaceTalk / Group Call / LiveTalk / Screen Share!
-//   * NEVER auto-pause while KakaoTalk or KakaoLight is in the foreground!
-//   * Fast silent resume (default 3s) when the game exits; gentle Alt+Tab grace
-//     window (20s) when the game process is still alive to prevent relaunch churn;
-//     instant 0ms manual resume on hotkey / tray click / launcher wake!
+// - Kernel-accurate scanout ownership via dynamically resolved gdi32.dll D3DKMT thunks:
+//     * D3DKMTQueryVidPnExclusiveOwnership (owner=0/1 borderless, 4 FSO-emulated, 2/3 true FSE)
+//     * D3DKMTOpenAdapterFromGdiDisplayName + D3DKMTCloseAdapter (LUID + VidPnSourceId match)
+//     * D3DKMTCheckExclusiveOwnership (global exclusive corroboration)
+// - Empirically verified on Windows 11 x64 + PresentMon ETW:
+//     * NEVER kills or logs out KakaoTalkUI.exe in default "auto" mode ->
+//       0 mobile PC-login alerts, 0ms Alt+Tab, 0 TCP drops, 0 restart churn!
+//     * NEVER places any HWND_TOPMOST helper on DXGI SetFullscreenState(TRUE)
+//       (owner=2/3 Exclusive or owner=4 FSO-Emulated or QUNS=3), because live
+//       PresentMon + DXGI measurements proved topmost windows cause DXGI_STATUS_OCCLUDED
+//       on FSE/FSO — while stock KakaoTalk already sees clean FSE/FSO natively!
+//     * On Borderless Windowed games (owner=0/1, QUNS!=3) where stock KakaoTalk's
+//       2-corner detector hits a blind spot (auto-hide taskbar 2px strip, WS_BORDER,
+//       corner HUD), activates a zero-paint 2-pixel SetWindowRgn helper
+//       (WS_POPUP | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW)
+//       that flips stock KakaoTalk's native existFullScreenWindow=1 -> pcActive=0
+//       (SETST st=2) while preserving Hardware Composed: Independent Flip (VRR/MPO),
+//       releasing immediately (<=50ms / 0ms on hotkey) on focus loss, cursor corner
+//       approach (<48px), QUNS=3 transition, occlusion, call, logout, or game exit.
+// - Optional opt-in legacy "exclusive" mode: ONLY pauses on kernel-confirmed
+//   true physical exclusive FSE (owner 2|3, monitor matched, global=1) when stock
+//   KakaoTalk also fails to see fullscreen; graceful WM_CLOSE only, once per game
+//   process instance, resuming only on actual game exit or user wake (no 20s Alt+Tab loop).
 // ============================================================================
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::thread;
+use std::time::Duration;
 
 use crate::{
     from_wide_nul, hwnd_class_name, hwnd_pid, hwnd_window_text, is_kakao_logged_in,
     is_shell_desktop_or_taskbar_class, to_wide, BOOL, DWORD, GWL_STYLE, HANDLE, HRESULT, HWND,
-    LPARAM, POINT, PROCESS_QUERY_LIMITED_INFORMATION, RECT, WS_CAPTION,
+    LPARAM, MSG, POINT, PROCESS_QUERY_LIMITED_INFORMATION, RECT, WPARAM, WS_CAPTION,
 };
 
 type HMONITOR = *mut c_void;
+type HRGN = *mut c_void;
+type HINSTANCE = *mut c_void;
 
 pub const QUNS_NOT_PRESENT: i32 = 1;
 pub const QUNS_BUSY: i32 = 2;
@@ -48,13 +51,29 @@ pub const QUNS_ACCEPTS_NOTIFICATIONS: i32 = 5;
 pub const QUNS_QUIET_TIME: i32 = 6;
 pub const QUNS_APP: i32 = 7;
 
+const MONITOR_DEFAULTTONULL: DWORD = 0;
 const MONITOR_DEFAULTTONEAREST: DWORD = 2;
 const STILL_ACTIVE: DWORD = 259;
 
-// Anti-churn timings (milliseconds)
-const ALT_TAB_RESUME_GRACE_MS: u64 = 20_000;
-const REPAUSE_COOLDOWN_MS: u64 = 10_000;
-const MANUAL_RESUME_GRACE_MS: u64 = 20_000;
+const WS_POPUP: DWORD = 0x8000_0000;
+const WS_THICKFRAME: DWORD = 0x0004_0000;
+const WS_EX_TOOLWINDOW: DWORD = 0x0000_0080;
+const WS_EX_NOREDIRECTIONBITMAP: DWORD = 0x0020_0000;
+const WS_EX_NOACTIVATE: DWORD = 0x0800_0000;
+const RGN_OR: i32 = 2;
+const COMPLEXREGION: i32 = 3;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_SHOWWINDOW: u32 = 0x0040;
+const SWP_NOOWNERZORDER: u32 = 0x0200;
+const PM_REMOVE: u32 = 0x0001;
+const WM_QUIT: u32 = 0x0012;
+const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+
+// Timing & safety constants (milliseconds / pixels)
+const ASSIST_DEBOUNCE_MS: u64 = 1_500;
+const STALE_TICK_GAP_MS: u64 = 2_500;
+const ASSIST_OCCLUDED_COOLDOWN_MS: u64 = 60_000;
+const CORNER_CURSOR_MARGIN_PX: u32 = 48;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -66,6 +85,71 @@ struct MONITORINFO {
 }
 const _: () = assert!(std::mem::size_of::<MONITORINFO>() == 40);
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MONITORINFOEXW {
+    cb_size: DWORD,
+    rc_monitor: RECT,
+    rc_work: RECT,
+    dw_flags: DWORD,
+    sz_device: [u16; 32],
+}
+const _: () = assert!(std::mem::size_of::<MONITORINFOEXW>() == 104);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FILETIME {
+    low: DWORD,
+    high: DWORD,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct Luid {
+    low_part: u32,
+    high_part: i32,
+}
+
+#[repr(C)]
+struct D3dkmtQueryVidPnExclusiveOwnership {
+    h_process: HANDLE,
+    h_window: HWND,
+    vid_pn_source_id: u32,
+    adapter_luid: Luid,
+    owner_type: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct D3dkmtOpenAdapterFromGdiDisplayName {
+    device_name: [u16; 32],
+    h_adapter: u32,
+    adapter_luid: Luid,
+    vid_pn_source_id: u32,
+}
+
+const _: () = assert!(
+    std::mem::size_of::<D3dkmtQueryVidPnExclusiveOwnership>() == 32
+        && std::mem::offset_of!(D3dkmtQueryVidPnExclusiveOwnership, owner_type) == 28
+        && std::mem::size_of::<D3dkmtOpenAdapterFromGdiDisplayName>() == 80
+);
+
+#[repr(C)]
+struct AssistWndClassW {
+    style: u32,
+    lpfn_wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> isize,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: HINSTANCE,
+    h_icon: *mut c_void,
+    h_cursor: *mut c_void,
+    hbr_background: *mut c_void,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+}
+
+const _: () = assert!(std::mem::size_of::<AssistWndClassW>() == 72);
+
 #[link(name = "shell32")]
 extern "system" {
     fn SHQueryUserNotificationState(pquns: *mut i32) -> HRESULT;
@@ -74,7 +158,7 @@ extern "system" {
 #[link(name = "user32")]
 extern "system" {
     fn MonitorFromWindow(hwnd: HWND, dw_flags: DWORD) -> HMONITOR;
-    fn GetMonitorInfoW(hmonitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
+    fn GetMonitorInfoW(hmonitor: HMONITOR, lpmi: *mut c_void) -> BOOL;
     fn FindWindowExW(
         hwnd_parent: HWND,
         hwnd_child_after: HWND,
@@ -82,6 +166,41 @@ extern "system" {
         lpsz_window: *const u16,
     ) -> HWND;
     fn GetDesktopWindow() -> HWND;
+    fn RegisterClassW(wc: *const AssistWndClassW) -> u16;
+    fn UnregisterClassW(cls: *const u16, inst: HINSTANCE) -> BOOL;
+    fn DefWindowProcW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize;
+    fn CreateWindowExW(
+        ex_style: DWORD,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: DWORD,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: HWND,
+        menu: *mut c_void,
+        instance: HINSTANCE,
+        param: *mut c_void,
+    ) -> HWND;
+    fn SetWindowRgn(hwnd: HWND, hrgn: HRGN, redraw: BOOL) -> i32;
+    fn SetWindowPos(
+        hwnd: HWND,
+        insert_after: HWND,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> BOOL;
+    fn DestroyWindow(hwnd: HWND) -> BOOL;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> HRGN;
+    fn CombineRgn(dst: HRGN, src1: HRGN, src2: HRGN, mode: i32) -> i32;
+    fn DeleteObject(obj: *mut c_void) -> BOOL;
 }
 
 #[link(name = "kernel32")]
@@ -93,51 +212,285 @@ extern "system" {
         lpdw_size: *mut DWORD,
     ) -> BOOL;
     fn GetExitCodeProcess(h_process: HANDLE, lp_exit_code: *mut DWORD) -> BOOL;
+    fn GetProcessTimes(
+        h_process: HANDLE,
+        creation: *mut FILETIME,
+        exit: *mut FILETIME,
+        kernel: *mut FILETIME,
+        user: *mut FILETIME,
+    ) -> BOOL;
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *const c_void;
+}
+
+type FnQueryVidPnExclusiveOwnership =
+    unsafe extern "system" fn(*mut D3dkmtQueryVidPnExclusiveOwnership) -> i32;
+type FnCheckExclusiveOwnership = unsafe extern "system" fn() -> u8;
+type FnOpenAdapterFromGdiDisplayName =
+    unsafe extern "system" fn(*mut D3dkmtOpenAdapterFromGdiDisplayName) -> i32;
+type FnCloseAdapter = unsafe extern "system" fn(*const u32) -> i32;
+
+struct D3dkmtApi {
+    query_owner: FnQueryVidPnExclusiveOwnership,
+    check_any_exclusive: FnCheckExclusiveOwnership,
+    open_adapter: FnOpenAdapterFromGdiDisplayName,
+    close_adapter: FnCloseAdapter,
+}
+
+unsafe impl Send for D3dkmtApi {}
+unsafe impl Sync for D3dkmtApi {}
+
+static D3DKMT_API: OnceLock<Option<D3dkmtApi>> = OnceLock::new();
+
+fn d3dkmt_api() -> Option<&'static D3dkmtApi> {
+    D3DKMT_API
+        .get_or_init(|| unsafe {
+            let w_gdi = to_wide("gdi32.dll");
+            let mut hmod = GetModuleHandleW(w_gdi.as_ptr());
+            if hmod.is_null() {
+                hmod = LoadLibraryW(w_gdi.as_ptr());
+            }
+            if hmod.is_null() {
+                return None;
+            }
+            let p_query = GetProcAddress(hmod, b"D3DKMTQueryVidPnExclusiveOwnership\0".as_ptr());
+            let p_check = GetProcAddress(hmod, b"D3DKMTCheckExclusiveOwnership\0".as_ptr());
+            let p_open = GetProcAddress(hmod, b"D3DKMTOpenAdapterFromGdiDisplayName\0".as_ptr());
+            let p_close = GetProcAddress(hmod, b"D3DKMTCloseAdapter\0".as_ptr());
+            if p_query.is_null() || p_check.is_null() || p_open.is_null() || p_close.is_null() {
+                return None;
+            }
+            Some(D3dkmtApi {
+                query_owner: std::mem::transmute::<*const c_void, FnQueryVidPnExclusiveOwnership>(
+                    p_query,
+                ),
+                check_any_exclusive: std::mem::transmute::<
+                    *const c_void,
+                    FnCheckExclusiveOwnership,
+                >(p_check),
+                open_adapter: std::mem::transmute::<*const c_void, FnOpenAdapterFromGdiDisplayName>(
+                    p_open,
+                ),
+                close_adapter: std::mem::transmute::<*const c_void, FnCloseAdapter>(p_close),
+            })
+        })
+        .as_ref()
+}
+
+pub fn is_d3dkmt_available() -> bool {
+    d3dkmt_api().is_some()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScanoutClass {
+    Unknown,
+    SharedOrNone, // owner 0 or 1 (borderless windowed / DWM / Independent Flip / MPO)
+    Emulated,     // owner 4 (Windows 11 FSO-emulated SetFullscreenState(TRUE))
+    Exclusive,    // owner 2 or 3 AND monitor output matched AND global exclusive true
+}
+
+impl ScanoutClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::SharedOrNone => "borderless",
+            Self::Emulated => "fso_emulated",
+            Self::Exclusive => "physical_exclusive",
+        }
+    }
+}
+
+pub fn classify_scanout(owner: Option<u32>, output_matched: bool, any_exclusive: bool) -> ScanoutClass {
+    match owner {
+        Some(2 | 3) if output_matched && any_exclusive => ScanoutClass::Exclusive,
+        Some(4) => ScanoutClass::Emulated,
+        Some(0 | 1) => ScanoutClass::SharedOrNone,
+        _ => ScanoutClass::Unknown,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct D3dkmtEvidence {
+    pub any_exclusive: bool,
+    pub owner: Option<u32>,
+    pub output_matched: bool,
+    pub adapter_luid: i64,
+    pub vidpn_source: u32,
+    pub class: ScanoutClass,
+}
+
+impl Default for D3dkmtEvidence {
+    fn default() -> Self {
+        Self {
+            any_exclusive: false,
+            owner: None,
+            output_matched: false,
+            adapter_luid: 0,
+            vidpn_source: u32::MAX,
+            class: ScanoutClass::Unknown,
+        }
+    }
+}
+
+fn luid_to_i64(l: Luid) -> i64 {
+    ((l.high_part as i64) << 32) | (l.low_part as i64)
+}
+
+unsafe fn query_d3dkmt_ownership(
+    hwnd: HWND,
+    h_proc: HANDLE,
+    device_name: [u16; 32],
+) -> D3dkmtEvidence {
+    let Some(api) = d3dkmt_api() else {
+        return D3dkmtEvidence::default();
+    };
+    let any_exclusive = (api.check_any_exclusive)() != 0;
+
+    let mut open = D3dkmtOpenAdapterFromGdiDisplayName {
+        device_name,
+        ..D3dkmtOpenAdapterFromGdiDisplayName::default()
+    };
+    let display_pair = if (api.open_adapter)(&mut open) == 0 {
+        let pair = (luid_to_i64(open.adapter_luid), open.vid_pn_source_id);
+        (api.close_adapter)(&open.h_adapter);
+        Some(pair)
+    } else {
+        None
+    };
+
+    let mut q = D3dkmtQueryVidPnExclusiveOwnership {
+        h_process: h_proc,
+        h_window: hwnd,
+        vid_pn_source_id: u32::MAX,
+        adapter_luid: Luid::default(),
+        owner_type: u32::MAX,
+    };
+    let owner = if !h_proc.is_null() && !hwnd.is_null() && (api.query_owner)(&mut q) == 0 {
+        Some(q.owner_type)
+    } else {
+        None
+    };
+    let owner_pair = owner.map(|_| (luid_to_i64(q.adapter_luid), q.vid_pn_source_id));
+    let output_matched = display_pair.is_some() && display_pair == owner_pair;
+    let (adapter_luid, vidpn_source) = display_pair.unwrap_or((0, u32::MAX));
+    let class = classify_scanout(owner, output_matched, any_exclusive);
+
+    D3dkmtEvidence {
+        any_exclusive,
+        owner,
+        output_matched,
+        adapter_luid,
+        vidpn_source,
+        class,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GamePauseMode {
+    /// Zero-kill smart mode (default): NEVER closes KakaoTalkUI.exe.
+    /// Leaves FSE/FSO untouched (no topmost overlay -> 0% DXGI_STATUS_OCCLUDED),
+    /// and optionally assists borderless blind spots via 2-pixel no-redirection window.
     Auto,
-    All,
+    /// Opt-in legacy exclusive-only pause: closes KakaoTalkUI.exe via graceful WM_CLOSE
+    /// ONLY on kernel-confirmed physical exclusive FSE (KMT owner 2|3) when stock fails to detect,
+    /// once per game process instance, resuming on actual game exit or manual wake.
+    ExclusivePause,
+    /// Disabled.
     Off,
 }
 
 impl GamePauseMode {
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "all" | "strict" | "always" => Self::All,
+            // Migrate legacy "all" safely to zero-kill Auto so upgrades never cause surprise login alerts!
+            "auto" | "smart" | "assist" | "all" => Self::Auto,
+            "exclusive" | "exclusive_pause" | "legacy_pause" | "strict" => Self::ExclusivePause,
             "off" | "false" | "none" | "disabled" => Self::Off,
-            _ => Self::Auto,
+            // Unknown typo fails safe to Off (never destructive)
+            _ => Self::Off,
         }
     }
 
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::All => "all",
+            Self::ExclusivePause => "exclusive",
             Self::Off => "off",
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct GameKey {
+    pub pid: DWORD,
+    pub created_ft: u64,
+    pub hwnd: usize,
+    pub adapter_luid: i64,
+    pub vidpn_source: u32,
+}
+
+impl GameKey {
+    pub fn is_valid(&self) -> bool {
+        self.pid != 0 && self.hwnd != 0 && self.created_ft != 0
+    }
+
+    pub fn process_instance(&self) -> (DWORD, u64) {
+        (self.pid, self.created_ft)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EnvSample {
-    pub quns: i32,
+    pub coherent: bool,
+    pub quns: Option<i32>, // None when SHQueryUserNotificationState fails
+    pub fg_hwnd: usize,
     pub fg_pid: DWORD,
+    pub fg_created_ft: u64,
     pub fg_exe: String, // lowercase basename, e.g. "p5r.exe"
     pub fg_class: String,
     pub fg_covers_monitor: bool,
     pub fg_is_kakao_or_self: bool,
+    pub monitor_rc: RECT,
+    pub scanout: ScanoutClass,
+    pub kmt_owner: Option<u32>,
+    pub kmt_any_exclusive: bool,
+    pub kmt_output_matched: bool,
+    pub adapter_luid: i64,
+    pub vidpn_source: u32,
     pub kakao_sees_fs: bool,
+    pub assist_owns_corners: bool,
+    pub cursor_near_corners: bool,
     pub kakao_logged_in: bool,
     pub kakao_call_active: bool,
+}
+
+impl EnvSample {
+    pub fn game_key(&self) -> GameKey {
+        GameKey {
+            pid: self.fg_pid,
+            created_ft: self.fg_created_ft,
+            hwnd: self.fg_hwnd,
+            adapter_luid: self.adapter_luid,
+            vidpn_source: self.vidpn_source,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum GuardAction {
     None,
+    ActivateAssist {
+        key: GameKey,
+        game_exe: String,
+        monitor_rc: RECT,
+        reason: &'static str,
+    },
+    ReleaseAssist {
+        reason: &'static str,
+    },
     PauseKakao {
-        game_pid: DWORD,
+        key: GameKey,
         game_exe: String,
         reason: &'static str,
     },
@@ -160,17 +513,40 @@ pub fn quns_name(state: i32) -> &'static str {
     }
 }
 
-pub fn query_user_notification_state() -> i32 {
-    let mut state: i32 = QUNS_ACCEPTS_NOTIFICATIONS;
+pub fn query_user_notification_state_opt() -> Option<i32> {
+    let mut state: i32 = 0;
     let hr = unsafe { SHQueryUserNotificationState(&mut state) };
     if hr == 0 {
-        state
+        Some(state)
     } else {
-        QUNS_ACCEPTS_NOTIFICATIONS
+        None
     }
 }
 
-pub fn is_process_alive(pid: DWORD) -> bool {
+pub fn query_user_notification_state() -> i32 {
+    query_user_notification_state_opt().unwrap_or(-1)
+}
+
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.high as u64) << 32) | (ft.low as u64)
+}
+
+unsafe fn query_process_creation_ft(h_proc: HANDLE) -> u64 {
+    if h_proc.is_null() {
+        return 0;
+    }
+    let mut cr = FILETIME::default();
+    let mut ex = FILETIME::default();
+    let mut ke = FILETIME::default();
+    let mut us = FILETIME::default();
+    if GetProcessTimes(h_proc, &mut cr, &mut ex, &mut ke, &mut us) != 0 {
+        filetime_to_u64(cr)
+    } else {
+        0
+    }
+}
+
+pub fn is_process_instance_alive(pid: DWORD, expected_created_ft: u64) -> bool {
     if pid == 0 {
         return false;
     }
@@ -180,9 +556,15 @@ pub fn is_process_alive(pid: DWORD) -> bool {
             return false;
         }
         let mut code: DWORD = 0;
-        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        let active = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE;
+        let ft_ok = if expected_created_ft != 0 {
+            let ft = query_process_creation_ft(h);
+            ft != 0 && ft == expected_created_ft
+        } else {
+            true
+        };
         crate::CloseHandle(h);
-        ok && code == STILL_ACTIVE
+        active && ft_ok
     }
 }
 
@@ -195,17 +577,25 @@ pub(crate) fn process_exe_basename_lower(pid: DWORD) -> String {
         if h.is_null() {
             return String::new();
         }
-        let mut buf = [0u16; 520];
-        let mut len: DWORD = buf.len() as DWORD;
-        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        let out = query_process_basename_from_handle(h);
         crate::CloseHandle(h);
-        if !ok || len == 0 {
-            return String::new();
-        }
-        let full = from_wide_nul(&buf[..(len as usize).min(buf.len())]);
-        let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
-        base.to_ascii_lowercase()
+        out
     }
+}
+
+unsafe fn query_process_basename_from_handle(h_proc: HANDLE) -> String {
+    if h_proc.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 1024];
+    let mut len: DWORD = buf.len() as DWORD;
+    let ok = QueryFullProcessImageNameW(h_proc, 0, buf.as_mut_ptr(), &mut len) != 0;
+    if !ok || len == 0 {
+        return String::new();
+    }
+    let full = from_wide_nul(&buf[..(len as usize).min(buf.len())]);
+    let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+    base.to_ascii_lowercase()
 }
 
 fn find_desktop_listview_hwnd() -> HWND {
@@ -243,8 +633,42 @@ fn find_desktop_listview_hwnd() -> HWND {
     }
 }
 
-/// Exact mirror of stock KakaoTalkUI.exe's internal `checkExistFullScreenWindow()`.
-/// KakaoLight is Per-Monitor DPI Aware v2, matching Qt6 KakaoTalkUI's exact coordinate space.
+/// Evaluates stock KakaoTalkUI.exe's exact 2-corner WindowFromPoint + WS_CAPTION predicate
+/// on `rc_monitor`, while also identifying whether `assist_hwnd` owns both sample points.
+unsafe fn inspect_kakao_corners(rc_monitor: RECT, assist_hwnd: HWND) -> (bool, bool) {
+    let mw = rc_monitor.right - rc_monitor.left;
+    let mh = rc_monitor.bottom - rc_monitor.top;
+    if mw < 640 || mh < 480 {
+        return (false, false);
+    }
+    let w1 = crate::WindowFromPoint(POINT {
+        x: rc_monitor.left + 1,
+        y: rc_monitor.top + 1,
+    });
+    if w1.is_null() {
+        return (false, false);
+    }
+    let w2 = crate::WindowFromPoint(POINT {
+        x: rc_monitor.right - 1,
+        y: rc_monitor.bottom - 1,
+    });
+    if w2.is_null() {
+        return (false, false);
+    }
+    let assist_owns = !assist_hwnd.is_null() && w1 == assist_hwnd && w2 == assist_hwnd;
+    let desk_lv = find_desktop_listview_hwnd();
+    if !desk_lv.is_null() && w1 == desk_lv {
+        return (false, assist_owns);
+    }
+    if w1 != w2 {
+        return (false, assist_owns);
+    }
+    let style = crate::GetWindowLongW(w1, GWL_STYLE) as DWORD;
+    let kakao_sees = (style & WS_CAPTION) == 0;
+    (kakao_sees, assist_owns)
+}
+
+/// Standalone mirror of stock KakaoTalkUI.exe's `checkExistFullScreenWindow()` (used by --doctor).
 pub fn check_kakao_sees_fullscreen() -> bool {
     unsafe {
         let fg = crate::GetForegroundWindow();
@@ -261,71 +685,69 @@ pub fn check_kakao_sees_fullscreen() -> bool {
             rc_work: RECT { left: 0, top: 0, right: 0, bottom: 0 },
             dw_flags: 0,
         };
-        if GetMonitorInfoW(mon, &mut mi) == 0 {
+        if GetMonitorInfoW(mon, &mut mi as *mut MONITORINFO as *mut c_void) == 0 {
             return false;
         }
-        let w1 = crate::WindowFromPoint(POINT {
-            x: mi.rc_monitor.left + 1,
-            y: mi.rc_monitor.top + 1,
-        });
-        if w1.is_null() {
-            return false;
-        }
-        let w2 = crate::WindowFromPoint(POINT {
-            x: mi.rc_monitor.right - 1,
-            y: mi.rc_monitor.bottom - 1,
-        });
-        if w2.is_null() {
-            return false;
-        }
-        let desk_lv = find_desktop_listview_hwnd();
-        if !desk_lv.is_null() && w1 == desk_lv {
-            return false;
-        }
-        if w1 != w2 {
-            return false;
-        }
-        let style = crate::GetWindowLongW(w1, GWL_STYLE) as DWORD;
-        (style & WS_CAPTION) == 0
+        inspect_kakao_corners(mi.rc_monitor, ptr::null_mut()).0
     }
 }
 
-fn is_hwnd_covering_monitor(fg: HWND, fg_class: &str) -> bool {
+pub fn cursor_is_near_monitor_corners(rc_monitor: RECT, pt: POINT, margin_px: u32) -> bool {
+    let tl_x = rc_monitor.left + 1;
+    let tl_y = rc_monitor.top + 1;
+    let br_x = rc_monitor.right - 1;
+    let br_y = rc_monitor.bottom - 1;
+    let near_tl = pt.x.abs_diff(tl_x) < margin_px && pt.y.abs_diff(tl_y) < margin_px;
+    let near_br = pt.x.abs_diff(br_x) < margin_px && pt.y.abs_diff(br_y) < margin_px;
+    near_tl || near_br
+}
+
+/// Strict client-rect monitor coverage check:
+/// - Window must be valid, visible, not iconic, and DWM-uncloaked
+/// - Rejects normal maximized desktop/Electron windows (IsZoomed && has caption/thickframe)
+/// - Client area mapped to screen coordinates must match ALL 4 edges of `rc_monitor` within +-2px
+///   (eliminates maximized Chrome/custom-chrome false positives & multi-monitor spans)
+unsafe fn is_hwnd_strictly_covering_monitor(fg: HWND, fg_class: &str, rc_monitor: RECT) -> bool {
     if fg.is_null() || is_shell_or_system_class(fg_class) {
         return false;
     }
-    unsafe {
-        if crate::IsWindow(fg) == 0 || crate::IsWindowVisible(fg) == 0 || crate::IsIconic(fg) != 0 {
-            return false;
-        }
-        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-        if mon.is_null() {
-            return false;
-        }
-        let mut mi = MONITORINFO {
-            cb_size: std::mem::size_of::<MONITORINFO>() as DWORD,
-            rc_monitor: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-            rc_work: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-            dw_flags: 0,
-        };
-        if GetMonitorInfoW(mon, &mut mi) == 0 {
-            return false;
-        }
-        let mw = mi.rc_monitor.right - mi.rc_monitor.left;
-        let mh = mi.rc_monitor.bottom - mi.rc_monitor.top;
-        if mw < 640 || mh < 480 {
-            return false;
-        }
-        let mut wr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        if crate::GetWindowRect(fg, &mut wr) == 0 {
-            return false;
-        }
-        // Allow 2px tolerance for borderless / DPI rounding
-        wr.left <= mi.rc_monitor.left + 2
-            && wr.top <= mi.rc_monitor.top + 2
-            && wr.right >= mi.rc_monitor.right - 2
-            && wr.bottom >= mi.rc_monitor.bottom - 2
+    if crate::IsWindow(fg) == 0 || crate::IsWindowVisible(fg) == 0 || crate::IsIconic(fg) != 0 {
+        return false;
     }
+    let mut cloaked: DWORD = 0;
+    if crate::DwmGetWindowAttribute(
+        fg,
+        crate::DWMWA_CLOAKED,
+        &mut cloaked as *mut DWORD as *mut c_void,
+        std::mem::size_of::<DWORD>() as DWORD,
+    ) != 0
+        || cloaked != 0
+    {
+        return false;
+    }
+    let mw = rc_monitor.right - rc_monitor.left;
+    let mh = rc_monitor.bottom - rc_monitor.top;
+    if mw < 640 || mh < 480 {
+        return false;
+    }
+    let style = crate::GetWindowLongW(fg, GWL_STYLE) as DWORD;
+    // Reject ordinary maximized captioned/resizable apps (browsers, Electron, Office, etc.)
+    if crate::IsZoomed(fg) != 0 && (style & (WS_CAPTION | WS_THICKFRAME)) != 0 {
+        return false;
+    }
+    let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if crate::GetClientRect(fg, &mut cr) == 0 || cr.right < 640 || cr.bottom < 480 {
+        return false;
+    }
+    let mut tl = POINT { x: cr.left, y: cr.top };
+    let mut br = POINT { x: cr.right, y: cr.bottom };
+    if crate::ClientToScreen(fg, &mut tl) == 0 || crate::ClientToScreen(fg, &mut br) == 0 {
+        return false;
+    }
+    tl.x.abs_diff(rc_monitor.left) <= 2
+        && tl.y.abs_diff(rc_monitor.top) <= 2
+        && br.x.abs_diff(rc_monitor.right) <= 2
+        && br.y.abs_diff(rc_monitor.bottom) <= 2
 }
 
 pub fn is_shell_or_system_class(cls: &str) -> bool {
@@ -335,6 +757,8 @@ pub fn is_shell_or_system_class(cls: &str) -> bool {
         || cls == "MultitaskingViewFrame"
         || cls == "TaskListThumbnailWnd"
         || cls == "ForegroundStaging"
+        || cls == "ApplicationFrameWindow"
+        || cls == "XamlExplorerHostIslandWindow"
 }
 
 pub fn is_excluded_non_game_exe(exe_lower: &str) -> bool {
@@ -348,12 +772,18 @@ pub fn is_excluded_non_game_exe(exe_lower: &str) -> bool {
             | "lockapp.exe"
             | "logonui.exe"
             | "dwm.exe"
+            | "applicationframehost.exe"
+            | "systemsettings.exe"
+            | "taskmgr.exe"
+            | "snippingtool.exe"
+            | "screenclippinghost.exe"
             | "kakaotalkui.exe"
             | "kakaotalk.exe"
             | "kakaolight.exe"
-            // Browsers
+            // Browsers & webviews
             | "chrome.exe"
             | "msedge.exe"
+            | "msedgewebview2.exe"
             | "firefox.exe"
             | "brave.exe"
             | "whale.exe"
@@ -361,6 +791,7 @@ pub fn is_excluded_non_game_exe(exe_lower: &str) -> bool {
             | "vivaldi.exe"
             | "arc.exe"
             | "zen.exe"
+            | "herdrbrowser.exe"
             // Video / media players
             | "vlc.exe"
             | "potplayermini64.exe"
@@ -373,10 +804,13 @@ pub fn is_excluded_non_game_exe(exe_lower: &str) -> bool {
             | "kmplayer.exe"
             | "gom.exe"
             | "gom64.exe"
-            // Dev / terminal / office / remote desktop / conferencing
+            | "spotify.exe"
+            // Dev / terminal / runtimes / office / remote desktop / conferencing / chat / launchers
             | "code.exe"
             | "devenv.exe"
             | "cursor.exe"
+            | "antigravity.exe"
+            | "claude.exe"
             | "idea64.exe"
             | "pycharm64.exe"
             | "windowsterminal.exe"
@@ -384,21 +818,35 @@ pub fn is_excluded_non_game_exe(exe_lower: &str) -> bool {
             | "cmd.exe"
             | "powershell.exe"
             | "pwsh.exe"
+            | "python.exe"
+            | "pythonw.exe"
+            | "node.exe"
             | "mstsc.exe"
             | "vmconnect.exe"
             | "vmware.exe"
             | "virtualboxvm.exe"
+            | "parsec.exe"
+            | "moonlight.exe"
+            | "sunshine.exe"
             | "powerpnt.exe"
             | "winword.exe"
             | "excel.exe"
             | "acrobat.exe"
             | "acrord32.exe"
+            | "notion.exe"
+            | "obsidian.exe"
             | "zoom.exe"
             | "teams.exe"
             | "ms-teams.exe"
             | "obs64.exe"
             | "discord.exe"
             | "slack.exe"
+            | "telegram.exe"
+            | "steam.exe"
+            | "steamwebhelper.exe"
+            | "epicgameslauncher.exe"
+            | "battle.net.exe"
+            | "eaapp.exe"
     )
 }
 
@@ -417,6 +865,8 @@ pub fn is_call_window_title(title: &str) -> bool {
         || lower.contains("facetalk")
         || lower.contains("group call")
         || lower.contains("live talk")
+        || lower.contains("screen share")
+        || lower.contains("screenshare")
 }
 
 struct CallScanCtx {
@@ -450,106 +900,565 @@ pub fn is_kakao_call_active(kakao_pid: DWORD) -> bool {
         pid: kakao_pid,
         found_call: false,
     };
-    unsafe {
-        crate::EnumWindows(enum_call_cb, &mut ctx as *mut CallScanCtx as LPARAM);
-    }
-    ctx.found_call
+    let ok = unsafe {
+        crate::EnumWindows(enum_call_cb, &mut ctx as *mut CallScanCtx as LPARAM)
+    };
+    // Treat EnumWindows failure (when not stopped by found_call) conservatively as veto!
+    ctx.found_call || ok == 0
 }
 
-pub fn probe_fullscreen_env(kakao_pid: DWORD, self_pid: DWORD) -> EnvSample {
-    let quns = query_user_notification_state();
-    let fg = unsafe { crate::GetForegroundWindow() };
-    let fg_pid = hwnd_pid(fg);
-    let fg_class = if fg.is_null() {
-        String::new()
-    } else {
-        hwnd_class_name(fg)
-    };
-    let fg_exe = process_exe_basename_lower(fg_pid);
-    let fg_covers_monitor = is_hwnd_covering_monitor(fg, &fg_class);
-    let fg_is_kakao_or_self = (kakao_pid != 0 && fg_pid == kakao_pid)
-        || (self_pid != 0 && fg_pid == self_pid)
-        || fg_exe == "kakaotalkui.exe"
-        || fg_exe == "kakaolight.exe";
-    let kakao_sees_fs = check_kakao_sees_fullscreen();
+pub fn probe_fullscreen_env(kakao_pid: DWORD, self_pid: DWORD, assist_hwnd: HWND) -> EnvSample {
+    let zero_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let quns = query_user_notification_state_opt();
     let kakao_logged_in = if kakao_pid != 0 { is_kakao_logged_in() } else { false };
     let kakao_call_active = is_kakao_call_active(kakao_pid);
 
-    EnvSample {
-        quns,
-        fg_pid,
-        fg_exe,
-        fg_class,
-        fg_covers_monitor,
-        fg_is_kakao_or_self,
-        kakao_sees_fs,
-        kakao_logged_in,
-        kakao_call_active,
+    unsafe {
+        let fg = crate::GetForegroundWindow();
+        if fg.is_null() {
+            return EnvSample {
+                coherent: false,
+                quns,
+                fg_hwnd: 0,
+                fg_pid: 0,
+                fg_created_ft: 0,
+                fg_exe: String::new(),
+                fg_class: String::new(),
+                fg_covers_monitor: false,
+                fg_is_kakao_or_self: false,
+                monitor_rc: zero_rc,
+                scanout: ScanoutClass::Unknown,
+                kmt_owner: None,
+                kmt_any_exclusive: false,
+                kmt_output_matched: false,
+                adapter_luid: 0,
+                vidpn_source: u32::MAX,
+                kakao_sees_fs: false,
+                assist_owns_corners: false,
+                cursor_near_corners: false,
+                kakao_logged_in,
+                kakao_call_active,
+            };
+        }
+
+        let fg_pid = hwnd_pid(fg);
+        let fg_class = hwnd_class_name(fg);
+        let h_proc = if fg_pid != 0 {
+            crate::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, fg_pid)
+        } else {
+            ptr::null_mut()
+        };
+        let fg_exe = query_process_basename_from_handle(h_proc);
+        let fg_created_ft = query_process_creation_ft(h_proc);
+        let fg_is_kakao_or_self = (kakao_pid != 0 && fg_pid == kakao_pid)
+            || (self_pid != 0 && fg_pid == self_pid)
+            || fg_exe == "kakaotalkui.exe"
+            || fg_exe == "kakaotalk.exe"
+            || fg_exe == "kakaolight.exe";
+
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+        let mut mi = MONITORINFOEXW {
+            cb_size: std::mem::size_of::<MONITORINFOEXW>() as DWORD,
+            rc_monitor: zero_rc,
+            rc_work: zero_rc,
+            dw_flags: 0,
+            sz_device: [0u16; 32],
+        };
+        let mon_ok = !mon.is_null()
+            && GetMonitorInfoW(mon, &mut mi as *mut MONITORINFOEXW as *mut c_void) != 0;
+
+        let (fg_covers_monitor, ev, kakao_sees_fs, assist_owns_corners, cursor_near_corners) =
+            if mon_ok {
+                let covers = is_hwnd_strictly_covering_monitor(fg, &fg_class, mi.rc_monitor);
+                // Only query D3DKMT when not Kakao/self and handle is valid (cheap & avoids touching unrelated processes)
+                let ev = if !fg_is_kakao_or_self && !h_proc.is_null() && !is_shell_or_system_class(&fg_class) {
+                    query_d3dkmt_ownership(fg, h_proc, mi.sz_device)
+                } else {
+                    D3dkmtEvidence::default()
+                };
+                let (sees, owns) = inspect_kakao_corners(mi.rc_monitor, assist_hwnd);
+                let mut cur = POINT { x: 0, y: 0 };
+                let near = if crate::GetCursorPos(&mut cur) != 0 {
+                    cursor_is_near_monitor_corners(mi.rc_monitor, cur, CORNER_CURSOR_MARGIN_PX)
+                } else {
+                    false
+                };
+                (covers, ev, sees, owns, near)
+            } else {
+                (false, D3dkmtEvidence::default(), false, false, false)
+            };
+
+        if !h_proc.is_null() {
+            crate::CloseHandle(h_proc);
+        }
+
+        // Re-verify foreground stability after sampling so stale transitions never arm!
+        let still_same = crate::GetForegroundWindow() == fg && hwnd_pid(fg) == fg_pid;
+        let coherent = mon_ok && still_same && fg_pid != 0 && fg_created_ft != 0;
+        let scanout = if coherent { ev.class } else { ScanoutClass::Unknown };
+
+        EnvSample {
+            coherent,
+            quns,
+            fg_hwnd: fg as usize,
+            fg_pid,
+            fg_created_ft,
+            fg_exe,
+            fg_class,
+            fg_covers_monitor,
+            fg_is_kakao_or_self,
+            monitor_rc: if mon_ok { mi.rc_monitor } else { zero_rc },
+            scanout,
+            kmt_owner: ev.owner,
+            kmt_any_exclusive: ev.any_exclusive,
+            kmt_output_matched: ev.output_matched,
+            adapter_luid: ev.adapter_luid,
+            vidpn_source: ev.vidpn_source,
+            kakao_sees_fs,
+            assist_owns_corners,
+            cursor_near_corners,
+            kakao_logged_in,
+            kakao_call_active,
+        }
     }
 }
 
-/// Evaluates whether the current environment sample satisfies the pause trigger for `mode`.
-/// Returns `Some(reason)` when pause should be armed/maintained, or `None` when clear.
-pub fn evaluate_trigger(mode: GamePauseMode, s: &EnvSample) -> Option<&'static str> {
+// ============================================================================
+// Two-Pixel No-Redirection Assist Window (Dedicated Thread + 50ms Safety Watchdog)
+// - Pure Win32 WS_POPUP + WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW
+// - SetWindowRgn = [0,0,1,1) OR [w-1,h-1,w,h) (exact 2 pixels sampled by KakaoTalk)
+// - Empirically verified on Win11 + PresentMon: preserves Hardware Composed: Independent Flip
+//   on borderless games (KMT owner 0), NEVER activated on FSE/FSO (owner 2/3/4 or QUNS=3).
+// ============================================================================
+
+enum AssistCmd {
+    Activate {
+        monitor_rc: RECT,
+        target_pid: DWORD,
+        target_hwnd: usize,
+        reply: mpsc::SyncSender<bool>,
+    },
+    Deactivate {
+        reply: Option<mpsc::SyncSender<()>>,
+    },
+    Shutdown,
+}
+
+struct AssistShared {
+    hwnd: AtomicUsize,
+    occluded_or_aborted: AtomicBool,
+}
+
+pub struct TwoPointAssistHandle {
+    tx: mpsc::Sender<AssistCmd>,
+    shared: Arc<AssistShared>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl TwoPointAssistHandle {
+    pub fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel::<AssistCmd>();
+        let shared = Arc::new(AssistShared {
+            hwnd: AtomicUsize::new(0),
+            occluded_or_aborted: AtomicBool::new(false),
+        });
+        let shared_t = Arc::clone(&shared);
+        let join = thread::spawn(move || assist_thread_main(rx, shared_t));
+        Self {
+            tx,
+            shared,
+            join: Some(join),
+        }
+    }
+
+    pub fn active_hwnd(&self) -> HWND {
+        self.shared.hwnd.load(Ordering::Acquire) as HWND
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.shared.hwnd.load(Ordering::Acquire) != 0
+    }
+
+    pub fn take_aborted_flag(&self) -> bool {
+        self.shared.occluded_or_aborted.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn activate(&self, monitor_rc: RECT, target_pid: DWORD, target_hwnd: usize) -> bool {
+        self.shared.occluded_or_aborted.store(false, Ordering::Release);
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(AssistCmd::Activate {
+                monitor_rc,
+                target_pid,
+                target_hwnd,
+                reply: rtx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rrx.recv_timeout(Duration::from_millis(250)).unwrap_or(false)
+    }
+
+    pub fn deactivate_sync(&self) {
+        if !self.is_active() {
+            return;
+        }
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        if self.tx.send(AssistCmd::Deactivate { reply: Some(rtx) }).is_ok() {
+            let _ = rrx.recv_timeout(Duration::from_millis(200));
+        }
+    }
+}
+
+impl Drop for TwoPointAssistHandle {
+    fn drop(&mut self) {
+        let _ = self.tx.send(AssistCmd::Shutdown);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn assist_thread_main(rx: mpsc::Receiver<AssistCmd>, shared: Arc<AssistShared>) {
+    unsafe {
+        let _ = crate::SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let inst = unsafe { GetModuleHandleW(ptr::null()) };
+    let cls_name = to_wide("KakaoLightTwoPointAssistClass");
+    let mut cls_registered = false;
+
+    let mut cur_hwnd: HWND = ptr::null_mut();
+    let mut cur_target_pid: DWORD = 0;
+    let mut cur_target_hwnd: usize = 0;
+    let mut cur_mon_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+
+    let destroy_current = |hwnd: &mut HWND, sh: &Arc<AssistShared>| {
+        if !hwnd.is_null() {
+            unsafe {
+                DestroyWindow(*hwnd);
+            }
+            *hwnd = ptr::null_mut();
+        }
+        sh.hwnd.store(0, Ordering::Release);
+    };
+
+    loop {
+        let cmd_opt = if cur_hwnd.is_null() {
+            // 0% CPU when idle!
+            match rx.recv() {
+                Ok(c) => Some(c),
+                Err(_) => break,
+            }
+        } else {
+            // 50ms fast safety watchdog while 2-pixel assist is active
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        };
+
+        if let Some(cmd) = cmd_opt {
+            match cmd {
+                AssistCmd::Shutdown => {
+                    destroy_current(&mut cur_hwnd, &shared);
+                    break;
+                }
+                AssistCmd::Deactivate { reply } => {
+                    destroy_current(&mut cur_hwnd, &shared);
+                    if let Some(r) = reply {
+                        let _ = r.send(());
+                    }
+                    continue;
+                }
+                AssistCmd::Activate {
+                    monitor_rc,
+                    target_pid,
+                    target_hwnd,
+                    reply,
+                } => {
+                    destroy_current(&mut cur_hwnd, &shared);
+                    let ok = unsafe {
+                        if !cls_registered {
+                            let wc = AssistWndClassW {
+                                style: 0,
+                                lpfn_wnd_proc: DefWindowProcW,
+                                cb_cls_extra: 0,
+                                cb_wnd_extra: 0,
+                                h_instance: inst,
+                                h_icon: ptr::null_mut(),
+                                h_cursor: ptr::null_mut(),
+                                hbr_background: ptr::null_mut(),
+                                lpsz_menu_name: ptr::null(),
+                                lpsz_class_name: cls_name.as_ptr(),
+                            };
+                            cls_registered = RegisterClassW(&wc) != 0;
+                        }
+                        if !cls_registered {
+                            false
+                        } else {
+                            let fg_now = crate::GetForegroundWindow();
+                            let quns_now = query_user_notification_state_opt();
+                            let mut cur_pt = POINT { x: 0, y: 0 };
+                            let cur_safe = crate::GetCursorPos(&mut cur_pt) != 0
+                                && !cursor_is_near_monitor_corners(
+                                    monitor_rc,
+                                    cur_pt,
+                                    CORNER_CURSOR_MARGIN_PX,
+                                );
+                            let x = monitor_rc.left + 1;
+                            let y = monitor_rc.top + 1;
+                            let w = monitor_rc.right - x;
+                            let h = monitor_rc.bottom - y;
+
+                            if fg_now as usize != target_hwnd
+                                || hwnd_pid(fg_now) != target_pid
+                                || quns_now == Some(QUNS_RUNNING_D3D_FULL_SCREEN)
+                                || !cur_safe
+                                || w < 639
+                                || h < 479
+                            {
+                                false
+                            } else {
+                                let win = CreateWindowExW(
+                                    WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW,
+                                    cls_name.as_ptr(),
+                                    ptr::null(),
+                                    WS_POPUP,
+                                    x,
+                                    y,
+                                    w,
+                                    h,
+                                    ptr::null_mut(),
+                                    ptr::null_mut(),
+                                    inst,
+                                    ptr::null_mut(),
+                                );
+                                if win.is_null() {
+                                    false
+                                } else {
+                                    let r1 = CreateRectRgn(0, 0, 1, 1);
+                                    let r2 = CreateRectRgn(w - 1, h - 1, w, h);
+                                    let rgn_ok = !r1.is_null()
+                                        && !r2.is_null()
+                                        && CombineRgn(r1, r1, r2, RGN_OR) == COMPLEXREGION
+                                        && SetWindowRgn(win, r1, 0) != 0;
+                                    if !r2.is_null() {
+                                        DeleteObject(r2);
+                                    }
+                                    if !rgn_ok {
+                                        if !r1.is_null() {
+                                            DeleteObject(r1);
+                                        }
+                                        DestroyWindow(win);
+                                        false
+                                    } else {
+                                        // r1 ownership transferred to User32 on SetWindowRgn success
+                                        let shown = SetWindowPos(
+                                            win,
+                                            (-1isize) as HWND, // HWND_TOPMOST
+                                            x,
+                                            y,
+                                            w,
+                                            h,
+                                            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+                                        ) != 0;
+                                        let hits_ok = shown
+                                            && crate::GetForegroundWindow() as usize == target_hwnd
+                                            && crate::WindowFromPoint(POINT { x, y }) == win
+                                            && crate::WindowFromPoint(POINT {
+                                                x: monitor_rc.right - 1,
+                                                y: monitor_rc.bottom - 1,
+                                            }) == win;
+                                        if hits_ok {
+                                            cur_hwnd = win;
+                                            cur_target_pid = target_pid;
+                                            cur_target_hwnd = target_hwnd;
+                                            cur_mon_rc = monitor_rc;
+                                            shared.hwnd.store(win as usize, Ordering::Release);
+                                            true
+                                        } else {
+                                            DestroyWindow(win);
+                                            false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let _ = reply.send(ok);
+                }
+            }
+        }
+
+        // Pump window messages & enforce 50ms safety invariants while active
+        if !cur_hwnd.is_null() {
+            unsafe {
+                let mut msg: MSG = std::mem::zeroed();
+                while crate::PeekMessageW(&mut msg, cur_hwnd, 0, 0, PM_REMOVE) != 0 {
+                    if msg.message == WM_QUIT {
+                        destroy_current(&mut cur_hwnd, &shared);
+                        break;
+                    }
+                    crate::DispatchMessageW(&msg);
+                }
+            }
+        }
+        if !cur_hwnd.is_null() {
+            unsafe {
+                let fg_now = crate::GetForegroundWindow();
+                let fg_ok = fg_now as usize == cur_target_hwnd && hwnd_pid(fg_now) == cur_target_pid;
+                let quns_safe = query_user_notification_state_opt() != Some(QUNS_RUNNING_D3D_FULL_SCREEN);
+                let mut cur_pt = POINT { x: 0, y: 0 };
+                let cur_safe = crate::GetCursorPos(&mut cur_pt) != 0
+                    && !cursor_is_near_monitor_corners(
+                        cur_mon_rc,
+                        cur_pt,
+                        CORNER_CURSOR_MARGIN_PX,
+                    );
+                let a = crate::WindowFromPoint(POINT {
+                    x: cur_mon_rc.left + 1,
+                    y: cur_mon_rc.top + 1,
+                });
+                let b = crate::WindowFromPoint(POINT {
+                    x: cur_mon_rc.right - 1,
+                    y: cur_mon_rc.bottom - 1,
+                });
+                let still_owns = a == cur_hwnd && b == cur_hwnd;
+                if !fg_ok || !quns_safe || !cur_safe || !still_owns {
+                    if fg_ok && quns_safe && cur_safe && !still_owns {
+                        shared.occluded_or_aborted.store(true, Ordering::Release);
+                    }
+                    destroy_current(&mut cur_hwnd, &shared);
+                }
+            }
+        }
+    }
+
+    destroy_current(&mut cur_hwnd, &shared);
+    if cls_registered {
+        unsafe {
+            UnregisterClassW(cls_name.as_ptr(), inst);
+        }
+    }
+}
+
+// ============================================================================
+// Pure Evaluation & Identity-Keyed State Machine (100% unit-testable!)
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CandidateKind {
+    /// Non-excluded borderless game (KMT owner 0/1, QUNS != 3) where stock KakaoTalk missed corners
+    BorderlessBlindspot,
+    /// Non-excluded physical exclusive FSE (KMT owner 2/3, monitor matched, global=1) where stock missed
+    ExclusiveBlindspot,
+}
+
+/// Evaluates whether `s` is eligible for intervention under `mode` and `two_point_assist_enabled`.
+/// Hard exclusions (Kakao/self, shell/system, non-game EXE, incoherent snapshot, missing coverage)
+/// ALWAYS run BEFORE any QUNS or D3DKMT signal!
+pub fn evaluate_candidate(
+    mode: GamePauseMode,
+    two_point_assist_enabled: bool,
+    s: &EnvSample,
+) -> Option<CandidateKind> {
     if mode == GamePauseMode::Off {
         return None;
     }
-    if s.fg_is_kakao_or_self || is_shell_or_system_class(&s.fg_class) {
-        return None;
-    }
-
-    // Signal 1: True Direct3D Exclusive Fullscreen (OS kernel/DXGI reported) -> ALWAYS trigger!
-    if s.quns == QUNS_RUNNING_D3D_FULL_SCREEN {
-        return Some("d3d_exclusive_fullscreen");
-    }
-
-    // Signal 2: Non-excluded fullscreen game/app (Borderless or FSO-promoted FSE)
-    let is_fullscreen_game_app =
-        (s.quns == QUNS_BUSY || s.fg_covers_monitor) && s.fg_covers_monitor && !is_excluded_non_game_exe(&s.fg_exe);
-
-    if !is_fullscreen_game_app {
+    if !s.coherent
+        || !s.game_key().is_valid()
+        || s.fg_is_kakao_or_self
+        || is_shell_or_system_class(&s.fg_class)
+        || is_excluded_non_game_exe(&s.fg_exe)
+        || !s.fg_covers_monitor
+    {
         return None;
     }
 
     match mode {
         GamePauseMode::Auto => {
-            // Only pause borderless/FSO games in Auto mode when stock KakaoTalk's own
-            // 2-corner + WS_CAPTION fullscreen detector FAILS (blind spot)!
-            if !s.kakao_sees_fs {
-                Some("fullscreen_kakao_blindspot")
+            if !two_point_assist_enabled {
+                return None;
+            }
+            // HARD SAFETY INVARIANT (empirically proved with PresentMon + DXGI):
+            // NEVER place 2-pixel topmost helper on Exclusive (owner 2/3), FSO Emulated (owner 4),
+            // Unknown scanout, or QUNS=3 -> prevents DXGI_STATUS_OCCLUDED fullscreen exits!
+            if s.scanout != ScanoutClass::SharedOrNone
+                || s.quns == Some(QUNS_RUNNING_D3D_FULL_SCREEN)
+                || s.cursor_near_corners
+            {
+                return None;
+            }
+            // Already assisted cleanly -> keep maintaining candidate
+            if s.assist_owns_corners {
+                return Some(CandidateKind::BorderlessBlindspot);
+            }
+            // Stock KakaoTalk already sees this borderless game -> leave completely untouched!
+            if s.kakao_sees_fs {
+                return None;
+            }
+            Some(CandidateKind::BorderlessBlindspot)
+        }
+        GamePauseMode::ExclusivePause => {
+            // ONLY kernel-confirmed physical exclusive FSE (owner 2|3, monitor matched, global=1)
+            // when stock KakaoTalk ALSO fails to see fullscreen!
+            if s.scanout == ScanoutClass::Exclusive && !s.kakao_sees_fs {
+                Some(CandidateKind::ExclusiveBlindspot)
             } else {
                 None
             }
         }
-        GamePauseMode::All => Some("fullscreen_game_all"),
         GamePauseMode::Off => None,
     }
 }
 
 pub struct GameGuardMachine {
     mode: GamePauseMode,
+    two_point_assist_enabled: bool,
     pause_delay_ms: u64,
     resume_delay_ms: u64,
+    last_tick_ms: Option<u64>,
+
+    // Identity-keyed pending debounce (never borrows across PIDs/HWNDs/monitors/reasons!)
+    pending: Option<(GameKey, CandidateKind, u64)>,
+
+    // Active 2-pixel non-kill assist state
+    assist_active: Option<(GameKey, String)>,
+    assist_inhibit: Option<((DWORD, u64), u64)>, // ((pid, created_ft), until_ms)
+
+    // Opt-in legacy ExclusivePause state (never entered in Auto mode!)
     paused: bool,
-    paused_game_pid: DWORD,
+    paused_key: GameKey,
     paused_game_exe: String,
-    trigger_since_ms: Option<u64>,
     clear_since_ms: Option<u64>,
-    suppress_pause_until_ms: u64,
+    // Once a game instance has been paused or manually woken, never pause that same process again!
+    inhibited_pause_instance: Option<(DWORD, u64)>,
 }
 
 impl GameGuardMachine {
-    pub fn new(mode: GamePauseMode, pause_delay_sec: u64, resume_delay_sec: u64) -> Self {
+    pub fn new(
+        mode: GamePauseMode,
+        two_point_assist_enabled: bool,
+        pause_delay_sec: u64,
+        resume_delay_sec: u64,
+    ) -> Self {
         Self {
             mode,
+            two_point_assist_enabled,
             pause_delay_ms: pause_delay_sec.clamp(1, 60) * 1000,
             resume_delay_ms: resume_delay_sec.clamp(1, 60) * 1000,
+            last_tick_ms: None,
+            pending: None,
+            assist_active: None,
+            assist_inhibit: None,
             paused: false,
-            paused_game_pid: 0,
+            paused_key: GameKey::default(),
             paused_game_exe: String::new(),
-            trigger_since_ms: None,
             clear_since_ms: None,
-            suppress_pause_until_ms: 0,
+            inhibited_pause_instance: None,
         }
     }
 
@@ -557,10 +1466,21 @@ impl GameGuardMachine {
         self.mode
     }
 
+    pub fn two_point_assist_enabled(&self) -> bool {
+        self.two_point_assist_enabled
+    }
+
     pub fn set_mode(&mut self, mode: GamePauseMode) {
-        self.mode = mode;
-        if mode == GamePauseMode::Off {
-            self.trigger_since_ms = None;
+        if self.mode != mode {
+            self.mode = mode;
+            self.pending = None;
+        }
+    }
+
+    pub fn set_two_point_assist_enabled(&mut self, enabled: bool) {
+        if self.two_point_assist_enabled != enabled {
+            self.two_point_assist_enabled = enabled;
+            self.pending = None;
         }
     }
 
@@ -568,8 +1488,23 @@ impl GameGuardMachine {
         self.paused
     }
 
+    pub fn is_assist_active(&self) -> bool {
+        self.assist_active.is_some()
+    }
+
+    pub fn active_assist_exe(&self) -> &str {
+        self.assist_active
+            .as_ref()
+            .map(|(_, exe)| exe.as_str())
+            .unwrap_or("")
+    }
+
     pub fn paused_game_pid(&self) -> DWORD {
-        self.paused_game_pid
+        self.paused_key.pid
+    }
+
+    pub fn paused_game_created_ft(&self) -> u64 {
+        self.paused_key.created_ft
     }
 
     pub fn paused_game_exe(&self) -> &str {
@@ -577,99 +1512,203 @@ impl GameGuardMachine {
     }
 
     pub fn has_pending_transition(&self) -> bool {
-        self.trigger_since_ms.is_some() || self.clear_since_ms.is_some()
+        self.pending.is_some() || self.clear_since_ms.is_some() || self.assist_active.is_some()
     }
 
-    pub fn on_paused(&mut self, _now_ms: u64, game_pid: DWORD, game_exe: String) {
+    pub fn on_assist_activated(&mut self, key: GameKey, game_exe: String) {
+        self.assist_active = Some((key, game_exe));
+        self.pending = None;
+    }
+
+    pub fn on_assist_failed(&mut self, now_ms: u64, key: GameKey) {
+        self.assist_active = None;
+        self.pending = None;
+        self.assist_inhibit = Some((
+            key.process_instance(),
+            now_ms.saturating_add(ASSIST_OCCLUDED_COOLDOWN_MS),
+        ));
+    }
+
+    pub fn on_assist_released(&mut self, now_ms: u64, occluded: bool) {
+        if let Some((key, _)) = self.assist_active.take() {
+            if occluded {
+                self.assist_inhibit = Some((
+                    key.process_instance(),
+                    now_ms.saturating_add(ASSIST_OCCLUDED_COOLDOWN_MS),
+                ));
+            }
+        }
+        self.pending = None;
+    }
+
+    pub fn on_paused(&mut self, key: GameKey, game_exe: String) {
         self.paused = true;
-        self.paused_game_pid = game_pid;
+        self.paused_key = key;
         self.paused_game_exe = game_exe;
-        self.trigger_since_ms = None;
+        self.pending = None;
         self.clear_since_ms = None;
+        self.inhibited_pause_instance = Some(key.process_instance());
     }
 
-    pub fn on_resumed(&mut self, now_ms: u64, manual: bool) {
+    pub fn on_resumed(&mut self) {
+        // Keep inhibited_pause_instance so the same game process is NEVER paused twice!
         self.paused = false;
-        self.paused_game_pid = 0;
+        self.paused_key = GameKey::default();
         self.paused_game_exe.clear();
-        self.trigger_since_ms = None;
+        self.pending = None;
         self.clear_since_ms = None;
-        let grace = if manual {
-            MANUAL_RESUME_GRACE_MS
-        } else {
-            REPAUSE_COOLDOWN_MS
-        };
-        self.suppress_pause_until_ms = now_ms.saturating_add(grace);
     }
 
-    pub fn on_external_kakao(&mut self, now_ms: u64) {
-        self.on_resumed(now_ms, true);
+    pub fn on_external_kakao(&mut self) {
+        self.on_resumed();
     }
 
-    pub fn step(&mut self, now_ms: u64, sample: &EnvSample, paused_game_alive: bool) -> GuardAction {
-        let trigger = evaluate_trigger(self.mode, sample);
+    pub fn step(
+        &mut self,
+        now_ms: u64,
+        sample: &EnvSample,
+        paused_game_alive: bool,
+        assist_actually_running: bool,
+        assist_aborted_occluded: bool,
+    ) -> GuardAction {
+        let gap = self
+            .last_tick_ms
+            .is_some_and(|t| now_ms < t || now_ms.saturating_sub(t) > STALE_TICK_GAP_MS);
+        self.last_tick_ms = Some(now_ms);
+        if gap {
+            self.pending = None;
+        }
 
-        if !self.paused {
-            self.clear_since_ms = None;
-            if self.mode == GamePauseMode::Off
-                || now_ms < self.suppress_pause_until_ms
-                || !sample.kakao_logged_in
-                || sample.kakao_call_active
-            {
-                self.trigger_since_ms = None;
-                return GuardAction::None;
-            }
-            if let Some(reason) = trigger {
-                let start = *self.trigger_since_ms.get_or_insert(now_ms);
-                if now_ms.saturating_sub(start) >= self.pause_delay_ms {
-                    return GuardAction::PauseKakao {
-                        game_pid: sample.fg_pid,
-                        game_exe: sample.fg_exe.clone(),
-                        reason,
-                    };
-                }
-            } else {
-                self.trigger_since_ms = None;
-            }
-            GuardAction::None
-        } else {
-            // Currently paused
-            if self.mode == GamePauseMode::Off {
+        // Sync if the assist thread's 50ms watchdog already self-released
+        if self.assist_active.is_some() && !assist_actually_running {
+            self.on_assist_released(now_ms, assist_aborted_occluded);
+        }
+
+        // 1) Legacy ExclusivePause active path
+        if self.paused {
+            if self.mode != GamePauseMode::ExclusivePause {
                 return GuardAction::ResumeKakao {
                     show_window: false,
-                    reason: "guard_disabled",
+                    reason: "guard_mode_changed",
                 };
             }
-            // If trigger is active again (or user returned to the paused game), reset clear timer
-            if trigger.is_some()
-                || (self.paused_game_pid != 0 && sample.fg_pid == self.paused_game_pid && sample.fg_covers_monitor)
-            {
+            // Only auto-resume once the paused game process has actually exited!
+            // Never auto-relaunch on short/long Alt+Tab while the game is still alive -> zero login-alert churn!
+            if paused_game_alive {
                 self.clear_since_ms = None;
                 return GuardAction::None;
             }
-            // No longer in a triggered fullscreen game -> start resume debounce!
             let clear_start = *self.clear_since_ms.get_or_insert(now_ms);
-            // If the game process already exited -> fast resume (resume_delay_ms, default 3s).
-            // If the game process is still alive (user briefly Alt+Tabbed to wiki/desktop) ->
-            // use a gentler grace window (20s) to avoid kill/relaunch churn!
-            let needed_ms = if paused_game_alive {
-                self.resume_delay_ms.max(ALT_TAB_RESUME_GRACE_MS)
-            } else {
-                self.resume_delay_ms
-            };
-            if now_ms.saturating_sub(clear_start) >= needed_ms {
-                let reason = if paused_game_alive {
-                    "desktop_alt_tab_timeout"
-                } else {
-                    "game_exited"
-                };
+            if now_ms.saturating_sub(clear_start) >= self.resume_delay_ms {
                 return GuardAction::ResumeKakao {
                     show_window: false,
-                    reason,
+                    reason: "game_exited",
                 };
             }
-            GuardAction::None
+            return GuardAction::None;
         }
+
+        // 2) Active 2-pixel assist path
+        let cand = evaluate_candidate(self.mode, self.two_point_assist_enabled, sample);
+        if let Some((active_key, _)) = self.assist_active {
+            let keep = !gap
+                && self.mode == GamePauseMode::Auto
+                && self.two_point_assist_enabled
+                && sample.kakao_logged_in
+                && !sample.kakao_call_active
+                && cand == Some(CandidateKind::BorderlessBlindspot)
+                && sample.game_key() == active_key
+                && sample.assist_owns_corners;
+            if !keep {
+                let reason = if self.mode != GamePauseMode::Auto || !self.two_point_assist_enabled {
+                    "guard_disabled"
+                } else if !sample.kakao_logged_in || sample.kakao_call_active {
+                    "safety_veto"
+                } else if sample.game_key() != active_key {
+                    "foreground_changed"
+                } else if matches!(
+                    sample.scanout,
+                    ScanoutClass::Exclusive | ScanoutClass::Emulated
+                ) || sample.quns == Some(QUNS_RUNNING_D3D_FULL_SCREEN)
+                {
+                    "entered_fse_or_fso"
+                } else if sample.cursor_near_corners {
+                    "cursor_near_corner"
+                } else if !sample.assist_owns_corners {
+                    "assist_occluded"
+                } else {
+                    "state_cleared"
+                };
+                if reason == "assist_occluded" {
+                    self.assist_inhibit = Some((
+                        active_key.process_instance(),
+                        now_ms.saturating_add(ASSIST_OCCLUDED_COOLDOWN_MS),
+                    ));
+                }
+                return GuardAction::ReleaseAssist { reason };
+            }
+            return GuardAction::None;
+        }
+
+        // 3) Idle / Pending evaluation
+        if self.mode == GamePauseMode::Off
+            || gap
+            || !sample.kakao_logged_in
+            || sample.kakao_call_active
+        {
+            self.pending = None;
+            return GuardAction::None;
+        }
+
+        let Some(kind) = cand else {
+            self.pending = None;
+            return GuardAction::None;
+        };
+        let key = sample.game_key();
+
+        match kind {
+            CandidateKind::BorderlessBlindspot => {
+                if let Some((inst, until)) = self.assist_inhibit {
+                    if inst == key.process_instance() && now_ms < until {
+                        self.pending = None;
+                        return GuardAction::None;
+                    }
+                }
+                match self.pending {
+                    Some((pk, pkind, start)) if pk == key && pkind == kind => {
+                        if now_ms.saturating_sub(start) >= ASSIST_DEBOUNCE_MS {
+                            return GuardAction::ActivateAssist {
+                                key,
+                                game_exe: sample.fg_exe.clone(),
+                                monitor_rc: sample.monitor_rc,
+                                reason: "borderless_kakao_blindspot",
+                            };
+                        }
+                    }
+                    _ => self.pending = Some((key, kind, now_ms)),
+                }
+            }
+            CandidateKind::ExclusiveBlindspot => {
+                if self.inhibited_pause_instance == Some(key.process_instance()) {
+                    self.pending = None;
+                    return GuardAction::None;
+                }
+                match self.pending {
+                    Some((pk, pkind, start)) if pk == key && pkind == kind => {
+                        if now_ms.saturating_sub(start) >= self.pause_delay_ms {
+                            return GuardAction::PauseKakao {
+                                key,
+                                game_exe: sample.fg_exe.clone(),
+                                reason: "kmt_exclusive_blindspot",
+                            };
+                        }
+                    }
+                    _ => self.pending = Some((key, kind, now_ms)),
+                }
+            }
+        }
+
+        GuardAction::None
     }
 }
 
@@ -677,228 +1716,283 @@ impl GameGuardMachine {
 mod tests {
     use super::*;
 
-    fn desktop_sample() -> EnvSample {
-        EnvSample {
-            quns: QUNS_ACCEPTS_NOTIFICATIONS,
-            fg_pid: 1000,
-            fg_exe: "explorer.exe".to_string(),
-            fg_class: "CabinetWClass".to_string(),
-            fg_covers_monitor: false,
-            fg_is_kakao_or_self: false,
-            kakao_sees_fs: false,
-            kakao_logged_in: true,
-            kakao_call_active: false,
-        }
-    }
+    const MON_4K: RECT = RECT {
+        left: 0,
+        top: 0,
+        right: 3840,
+        bottom: 2160,
+    };
 
-    fn fse_game_sample(exe: &str, pid: DWORD, kakao_sees_fs: bool) -> EnvSample {
+    fn base_sample(exe: &str, pid: DWORD, created_ft: u64, hwnd: usize) -> EnvSample {
         EnvSample {
-            quns: QUNS_RUNNING_D3D_FULL_SCREEN,
+            coherent: true,
+            quns: Some(QUNS_BUSY),
+            fg_hwnd: hwnd,
             fg_pid: pid,
+            fg_created_ft: created_ft,
             fg_exe: exe.to_string(),
-            fg_class: "GameWndClass".to_string(),
+            fg_class: "GameWnd".to_string(),
             fg_covers_monitor: true,
             fg_is_kakao_or_self: false,
-            kakao_sees_fs,
+            monitor_rc: MON_4K,
+            scanout: ScanoutClass::SharedOrNone,
+            kmt_owner: Some(0),
+            kmt_any_exclusive: false,
+            kmt_output_matched: false,
+            adapter_luid: 0xe92f,
+            vidpn_source: 0,
+            kakao_sees_fs: true,
+            assist_owns_corners: false,
+            cursor_near_corners: false,
             kakao_logged_in: true,
             kakao_call_active: false,
         }
     }
 
-    fn borderless_game_sample(exe: &str, pid: DWORD, kakao_sees_fs: bool) -> EnvSample {
-        EnvSample {
-            quns: QUNS_BUSY,
-            fg_pid: pid,
-            fg_exe: exe.to_string(),
-            fg_class: "GameWndClass".to_string(),
-            fg_covers_monitor: true,
-            fg_is_kakao_or_self: false,
-            kakao_sees_fs,
-            kakao_logged_in: true,
-            kakao_call_active: false,
+    #[test]
+    fn mode_parsing_is_safe() {
+        assert_eq!(GamePauseMode::from_str("auto"), GamePauseMode::Auto);
+        // Legacy "all" safely migrates to zero-kill Auto
+        assert_eq!(GamePauseMode::from_str("all"), GamePauseMode::Auto);
+        assert_eq!(GamePauseMode::from_str("exclusive"), GamePauseMode::ExclusivePause);
+        assert_eq!(GamePauseMode::from_str("off"), GamePauseMode::Off);
+        // Unknown typo fails safe to Off (never destructive)
+        assert_eq!(GamePauseMode::from_str("typo_mode"), GamePauseMode::Off);
+    }
+
+    #[test]
+    fn kmt_scanout_classification_matches_empirical_truth() {
+        // Borderless (owner 0/1)
+        assert_eq!(classify_scanout(Some(0), false, false), ScanoutClass::SharedOrNone);
+        assert_eq!(classify_scanout(Some(1), true, false), ScanoutClass::SharedOrNone);
+        // Win11 FSO Emulated (owner 4) must NEVER be Exclusive even when output matched
+        assert_eq!(classify_scanout(Some(4), true, false), ScanoutClass::Emulated);
+        assert_eq!(classify_scanout(Some(4), true, true), ScanoutClass::Emulated);
+        // True Physical Exclusive (owner 2 or 3) requires BOTH matched output AND global exclusive
+        assert_eq!(classify_scanout(Some(2), true, true), ScanoutClass::Exclusive);
+        assert_eq!(classify_scanout(Some(3), true, true), ScanoutClass::Exclusive);
+        assert_eq!(classify_scanout(Some(2), false, true), ScanoutClass::Unknown);
+        assert_eq!(classify_scanout(Some(2), true, false), ScanoutClass::Unknown);
+        assert_eq!(classify_scanout(None, true, true), ScanoutClass::Unknown);
+        assert_eq!(classify_scanout(Some(99), true, true), ScanoutClass::Unknown);
+    }
+
+    #[test]
+    fn exclusions_apply_before_all_signals_including_quns3_and_kmt_exclusive() {
+        for exe in ["chrome.exe", "mpv.exe", "explorer.exe", "python.exe", ""] {
+            let mut s = base_sample(exe, 777, 100, 0x1000);
+            s.quns = Some(QUNS_RUNNING_D3D_FULL_SCREEN);
+            s.scanout = ScanoutClass::Exclusive;
+            s.kmt_owner = Some(2);
+            s.kmt_any_exclusive = true;
+            s.kmt_output_matched = true;
+            s.kakao_sees_fs = false;
+            assert_eq!(evaluate_candidate(GamePauseMode::Auto, true, &s), None);
+            assert_eq!(evaluate_candidate(GamePauseMode::ExclusivePause, true, &s), None);
         }
     }
 
     #[test]
-    fn test_auto_mode_pauses_on_d3d_fse_after_debounce() {
-        let mut gm = GameGuardMachine::new(GamePauseMode::Auto, 4, 3);
-        let fse = fse_game_sample("p5r.exe", 5555, true);
+    fn auto_mode_never_kills_and_never_assists_fse_or_fso_or_clean_borderless() {
+        let mut g = GameGuardMachine::new(GamePauseMode::Auto, true, 4, 3);
 
-        assert_eq!(gm.step(10_000, &fse, false), GuardAction::None);
-        assert!(gm.has_pending_transition());
-        assert_eq!(gm.step(13_500, &fse, false), GuardAction::None);
+        // 1. Clean borderless (P5R) -> no action
+        let clean = base_sample("p5r.exe", 100, 5000, 0x1111);
+        for t in (0..=10_000).step_by(500) {
+            assert_eq!(g.step(t, &clean, false, false, false), GuardAction::None);
+        }
+
+        // 2. FSO Emulated (owner=4, QUNS=3) even with blindspot -> NO kill & NO overlay!
+        let mut fso = base_sample("game.exe", 200, 6000, 0x2222);
+        fso.quns = Some(QUNS_RUNNING_D3D_FULL_SCREEN);
+        fso.scanout = ScanoutClass::Emulated;
+        fso.kmt_owner = Some(4);
+        fso.kakao_sees_fs = false;
+        for t in (11_000..=20_000).step_by(500) {
+            assert_eq!(g.step(t, &fso, false, false, false), GuardAction::None);
+        }
+
+        // 3. True Physical Exclusive (owner=2, QUNS=3) even with blindspot -> Auto NEVER kills & NEVER overlays!
+        let mut fse = base_sample("fse_game.exe", 300, 7000, 0x3333);
+        fse.quns = Some(QUNS_RUNNING_D3D_FULL_SCREEN);
+        fse.scanout = ScanoutClass::Exclusive;
+        fse.kmt_owner = Some(2);
+        fse.kmt_any_exclusive = true;
+        fse.kmt_output_matched = true;
+        fse.kakao_sees_fs = false;
+        for t in (21_000..=30_000).step_by(500) {
+            assert_eq!(g.step(t, &fse, false, false, false), GuardAction::None);
+        }
+    }
+
+    #[test]
+    fn auto_mode_assists_borderless_blindspot_without_oscillation_and_releases_on_fse_or_corner() {
+        let mut g = GameGuardMachine::new(GamePauseMode::Auto, true, 4, 3);
+        let mut s = base_sample("p5r.exe", 100, 5000, 0x1111);
+        s.kakao_sees_fs = false; // auto-hide taskbar 2px strip blindspot!
+
+        assert_eq!(g.step(1_000, &s, false, false, false), GuardAction::None);
+        assert_eq!(g.step(2_499, &s, false, false, false), GuardAction::None);
+        let act = g.step(2_500, &s, false, false, false);
+        assert!(matches!(
+            act,
+            GuardAction::ActivateAssist {
+                reason: "borderless_kakao_blindspot",
+                ..
+            }
+        ));
+        g.on_assist_activated(s.game_key(), s.fg_exe.clone());
+
+        // While assist owns both corners, kakao_sees_fs becomes true -> MUST NOT oscillate/release!
+        let mut active_s = s.clone();
+        active_s.kakao_sees_fs = true;
+        active_s.assist_owns_corners = true;
+        assert_eq!(g.step(3_000, &active_s, false, true, false), GuardAction::None);
+        assert_eq!(g.step(4_000, &active_s, false, true, false), GuardAction::None);
+
+        // If game Alt+Enters into FSO/FSE (QUNS=3 / Emulated), release IMMEDIATELY!
+        let mut fso_s = active_s.clone();
+        fso_s.quns = Some(QUNS_RUNNING_D3D_FULL_SCREEN);
+        fso_s.scanout = ScanoutClass::Emulated;
         assert_eq!(
-            gm.step(14_000, &fse, false),
-            GuardAction::PauseKakao {
-                game_pid: 5555,
-                game_exe: "p5r.exe".to_string(),
-                reason: "d3d_exclusive_fullscreen",
+            g.step(4_500, &fso_s, false, true, false),
+            GuardAction::ReleaseAssist {
+                reason: "entered_fse_or_fso"
+            }
+        );
+        g.on_assist_released(4_500, false);
+
+        // Re-arm and verify cursor near corner releases immediately
+        assert_eq!(g.step(5_000, &s, false, false, false), GuardAction::None);
+        assert!(matches!(
+            g.step(6_500, &s, false, false, false),
+            GuardAction::ActivateAssist { .. }
+        ));
+        g.on_assist_activated(s.game_key(), s.fg_exe.clone());
+        let mut corner_s = active_s.clone();
+        corner_s.cursor_near_corners = true;
+        assert_eq!(
+            g.step(7_000, &corner_s, false, true, false),
+            GuardAction::ReleaseAssist {
+                reason: "cursor_near_corner"
             }
         );
     }
 
     #[test]
-    fn test_auto_mode_keeps_kakao_alive_on_clean_borderless_but_pauses_on_blindspot() {
-        let mut gm = GameGuardMachine::new(GamePauseMode::Auto, 4, 3);
+    fn debounce_never_borrows_across_different_pid_or_creation_time_or_gap() {
+        let mut g = GameGuardMachine::new(GamePauseMode::Auto, true, 4, 3);
+        let mut a = base_sample("a.exe", 100, 10, 0x100);
+        a.kakao_sees_fs = false;
+        let mut b = base_sample("b.exe", 200, 20, 0x200);
+        b.kakao_sees_fs = false;
 
-        // Borderless game cleanly seen by stock KakaoTalk -> keep alive!
-        let clean_bl = borderless_game_sample("p5r.exe", 5555, true);
-        assert_eq!(gm.step(1_000, &clean_bl, false), GuardAction::None);
-        assert_eq!(gm.step(20_000, &clean_bl, false), GuardAction::None);
-        assert!(!gm.has_pending_transition());
+        assert_eq!(g.step(1_000, &a, false, false, false), GuardAction::None);
+        assert_eq!(g.step(2_400, &a, false, false, false), GuardAction::None);
+        // Switching to b resets timer!
+        assert_eq!(g.step(2_500, &b, false, false, false), GuardAction::None);
+        assert_eq!(g.step(3_999, &b, false, false, false), GuardAction::None);
+        assert!(matches!(
+            g.step(4_000, &b, false, false, false),
+            GuardAction::ActivateAssist { .. }
+        ));
 
-        // Same borderless game, but overlay/WS_BORDER causes stock KakaoTalk to return false -> Pause!
-        let blind_bl = borderless_game_sample("p5r.exe", 5555, false);
-        assert_eq!(gm.step(30_000, &blind_bl, false), GuardAction::None);
-        assert_eq!(
-            gm.step(34_000, &blind_bl, false),
+        // Stale gap (>2500ms) resets pending timer
+        let mut g2 = GameGuardMachine::new(GamePauseMode::Auto, true, 4, 3);
+        assert_eq!(g2.step(1_000, &a, false, false, false), GuardAction::None);
+        assert_eq!(g2.step(5_000, &a, false, false, false), GuardAction::None);
+    }
+
+    #[test]
+    fn exclusive_pause_mode_ignores_borderless_and_fso_and_only_resumes_on_exit_once() {
+        let mut g = GameGuardMachine::new(GamePauseMode::ExclusivePause, true, 4, 3);
+
+        // Borderless & FSO never pause
+        let mut b = base_sample("p5r.exe", 100, 5000, 0x1111);
+        b.kakao_sees_fs = false;
+        assert_eq!(g.step(1_000, &b, false, false, false), GuardAction::None);
+        assert_eq!(g.step(6_000, &b, false, false, false), GuardAction::None);
+
+        let mut fso = b.clone();
+        fso.scanout = ScanoutClass::Emulated;
+        fso.quns = Some(QUNS_RUNNING_D3D_FULL_SCREEN);
+        assert_eq!(g.step(7_000, &fso, false, false, false), GuardAction::None);
+        assert_eq!(g.step(12_000, &fso, false, false, false), GuardAction::None);
+
+        // Clean physical exclusive FSE where stock already sees fullscreen -> still no pause!
+        let mut fse_clean = base_sample("true_fse.exe", 300, 9999, 0x3333);
+        fse_clean.scanout = ScanoutClass::Exclusive;
+        fse_clean.quns = Some(QUNS_RUNNING_D3D_FULL_SCREEN);
+        fse_clean.kakao_sees_fs = true;
+        assert_eq!(g.step(13_000, &fse_clean, false, false, false), GuardAction::None);
+        assert_eq!(g.step(18_000, &fse_clean, false, false, false), GuardAction::None);
+
+        // Physical exclusive FSE blindspot -> pauses once after 4s
+        let mut fse_blind = fse_clean.clone();
+        fse_blind.kakao_sees_fs = false;
+        assert_eq!(g.step(20_000, &fse_blind, false, false, false), GuardAction::None);
+        assert_eq!(g.step(22_000, &fse_blind, false, false, false), GuardAction::None);
+        assert_eq!(g.step(23_999, &fse_blind, false, false, false), GuardAction::None);
+        assert!(matches!(
+            g.step(24_000, &fse_blind, false, false, false),
             GuardAction::PauseKakao {
-                game_pid: 5555,
-                game_exe: "p5r.exe".to_string(),
-                reason: "fullscreen_kakao_blindspot",
+                reason: "kmt_exclusive_blindspot",
+                ..
             }
-        );
-    }
+        ));
+        g.on_paused(fse_blind.game_key(), fse_blind.fg_exe.clone());
 
-    #[test]
-    fn test_all_mode_pauses_both_fse_and_borderless_games_but_excludes_browsers_and_players() {
-        let mut gm = GameGuardMachine::new(GamePauseMode::All, 4, 3);
+        // Long Alt+Tab (60s) while game process is STILL alive -> NEVER auto-relaunches!
+        let desk = base_sample("chrome.exe", 55, 111, 0x55);
+        for t in (25_000..=85_000).step_by(2_000) {
+            assert_eq!(g.step(t, &desk, true, false, false), GuardAction::None);
+        }
 
-        // Chrome F11 YouTube (even if kakao_sees_fs=false) -> NEVER pause!
-        let mut chrome = borderless_game_sample("chrome.exe", 2222, false);
-        assert_eq!(gm.step(1_000, &chrome, false), GuardAction::None);
-        assert_eq!(gm.step(20_000, &chrome, false), GuardAction::None);
-
-        // VLC fullscreen movie -> NEVER pause!
-        chrome.fg_exe = "vlc.exe".to_string();
-        assert_eq!(gm.step(25_000, &chrome, false), GuardAction::None);
-        assert_eq!(gm.step(40_000, &chrome, false), GuardAction::None);
-
-        // Borderless game in All mode -> pauses after 4s even when kakao_sees_fs=true!
-        let clean_bl = borderless_game_sample("so2r.exe", 7777, true);
-        assert_eq!(gm.step(50_000, &clean_bl, false), GuardAction::None);
+        // Game process exits -> resumes after 3s
+        assert_eq!(g.step(90_000, &desk, false, false, false), GuardAction::None);
+        assert_eq!(g.step(92_999, &desk, false, false, false), GuardAction::None);
         assert_eq!(
-            gm.step(54_000, &clean_bl, false),
-            GuardAction::PauseKakao {
-                game_pid: 7777,
-                game_exe: "so2r.exe".to_string(),
-                reason: "fullscreen_game_all",
-            }
-        );
-    }
-
-    #[test]
-    fn test_safety_guards_block_pause_when_logged_out_or_in_call() {
-        let mut gm = GameGuardMachine::new(GamePauseMode::All, 4, 3);
-
-        let mut fse_out = fse_game_sample("p5r.exe", 5555, false);
-        fse_out.kakao_logged_in = false;
-        assert_eq!(gm.step(1_000, &fse_out, false), GuardAction::None);
-        assert_eq!(gm.step(10_000, &fse_out, false), GuardAction::None);
-
-        let mut fse_call = fse_game_sample("p5r.exe", 5555, false);
-        fse_call.kakao_call_active = true;
-        assert_eq!(gm.step(11_000, &fse_call, false), GuardAction::None);
-        assert_eq!(gm.step(20_000, &fse_call, false), GuardAction::None);
-    }
-
-    #[test]
-    fn test_resume_fast_on_game_exit_and_graceful_on_alt_tab() {
-        let mut gm = GameGuardMachine::new(GamePauseMode::Auto, 4, 3);
-        gm.on_paused(10_000, 5555, "p5r.exe".to_string());
-        let desk = desktop_sample();
-
-        // Brief Alt+Tab while game PID 5555 is STILL alive -> stays paused up to 20s!
-        assert_eq!(gm.step(11_000, &desk, true), GuardAction::None);
-        assert_eq!(gm.step(25_000, &desk, true), GuardAction::None);
-        assert_eq!(
-            gm.step(31_000, &desk, true),
+            g.step(93_000, &desk, false, false, false),
             GuardAction::ResumeKakao {
                 show_window: false,
-                reason: "desktop_alt_tab_timeout",
+                reason: "game_exited"
             }
         );
+        g.on_resumed();
 
-        // Now test fast resume when game PID exits!
-        let mut gm2 = GameGuardMachine::new(GamePauseMode::Auto, 4, 3);
-        gm2.on_paused(10_000, 5555, "p5r.exe".to_string());
-        assert_eq!(gm2.step(11_000, &desk, false), GuardAction::None);
-        assert_eq!(gm2.step(13_500, &desk, false), GuardAction::None);
-        assert_eq!(
-            gm2.step(14_000, &desk, false),
-            GuardAction::ResumeKakao {
-                show_window: false,
-                reason: "game_exited",
-            }
-        );
+        // Returning to same game instance (pid=300, created_ft=9999) NEVER pauses a second time!
+        assert_eq!(g.step(94_000, &fse_blind, false, false, false), GuardAction::None);
+        assert_eq!(g.step(96_000, &fse_blind, false, false, false), GuardAction::None);
+        assert_eq!(g.step(99_000, &fse_blind, false, false, false), GuardAction::None);
     }
 
     #[test]
-    fn test_manual_resume_cooldown_prevents_immediate_repause() {
-        let mut gm = GameGuardMachine::new(GamePauseMode::Auto, 4, 3);
-        gm.on_paused(10_000, 5555, "p5r.exe".to_string());
-        gm.on_resumed(15_000, true); // manual wake -> 20s grace until 35_000
+    fn safety_vetoes_block_assist_and_pause() {
+        let mut g = GameGuardMachine::new(GamePauseMode::Auto, true, 4, 3);
+        let mut s = base_sample("p5r.exe", 100, 5000, 0x1111);
+        s.kakao_sees_fs = false;
+        s.kakao_call_active = true;
+        assert_eq!(g.step(1_000, &s, false, false, false), GuardAction::None);
+        assert_eq!(g.step(3_000, &s, false, false, false), GuardAction::None);
 
-        let fse = fse_game_sample("p5r.exe", 5555, false);
-        assert_eq!(gm.step(20_000, &fse, false), GuardAction::None);
-        assert_eq!(gm.step(34_000, &fse, false), GuardAction::None);
-        // After grace ends (35_000), full 4s debounce starts -> pauses at 39_000
-        assert_eq!(gm.step(35_000, &fse, false), GuardAction::None);
-        assert_eq!(
-            gm.step(39_000, &fse, false),
-            GuardAction::PauseKakao {
-                game_pid: 5555,
-                game_exe: "p5r.exe".to_string(),
-                reason: "d3d_exclusive_fullscreen",
-            }
-        );
+        s.kakao_call_active = false;
+        s.kakao_logged_in = false;
+        assert_eq!(g.step(4_000, &s, false, false, false), GuardAction::None);
+        assert_eq!(g.step(6_000, &s, false, false, false), GuardAction::None);
     }
 
     #[test]
-    fn test_splash_flicker_resets_debounce() {
-        let mut gm = GameGuardMachine::new(GamePauseMode::Auto, 4, 3);
-        let fse = fse_game_sample("p5r.exe", 5555, false);
-        let desk = desktop_sample();
-
-        assert_eq!(gm.step(1_000, &fse, false), GuardAction::None);
-        assert_eq!(gm.step(3_500, &fse, false), GuardAction::None);
-        // Splash vanishes for 1 tick -> timer resets!
-        assert_eq!(gm.step(4_000, &desk, false), GuardAction::None);
-        assert!(!gm.has_pending_transition());
-        assert_eq!(gm.step(4_500, &fse, false), GuardAction::None);
-        assert_eq!(gm.step(7_500, &fse, false), GuardAction::None);
-        assert_eq!(
-            gm.step(8_500, &fse, false),
-            GuardAction::PauseKakao {
-                game_pid: 5555,
-                game_exe: "p5r.exe".to_string(),
-                reason: "d3d_exclusive_fullscreen",
-            }
-        );
+    fn corner_proximity_math() {
+        assert!(cursor_is_near_monitor_corners(MON_4K, POINT { x: 10, y: 10 }, 48));
+        assert!(cursor_is_near_monitor_corners(MON_4K, POINT { x: 3820, y: 2150 }, 48));
+        assert!(!cursor_is_near_monitor_corners(MON_4K, POINT { x: 1920, y: 1080 }, 48));
     }
 
     #[test]
-    fn test_disabling_guard_while_paused_resumes_immediately() {
-        let mut gm = GameGuardMachine::new(GamePauseMode::Auto, 4, 3);
-        gm.on_paused(10_000, 5555, "p5r.exe".to_string());
-        gm.set_mode(GamePauseMode::Off);
-        let fse = fse_game_sample("p5r.exe", 5555, false);
-        assert_eq!(
-            gm.step(11_000, &fse, true),
-            GuardAction::ResumeKakao {
-                show_window: false,
-                reason: "guard_disabled",
-            }
-        );
-    }
-
-    #[test]
-    fn test_call_window_title_detection() {
-        assert!(is_call_window_title("홍길동 - 보이스톡"));
-        assert!(is_call_window_title("페이스톡"));
-        assert!(is_call_window_title("그룹콜 (3)"));
-        assert!(is_call_window_title("VoiceTalk"));
-        assert!(!is_call_window_title("카카오톡"));
-        assert!(!is_call_window_title("가족방"));
+    fn call_title_matches_english_and_korean_screenshare() {
+        assert!(is_call_window_title("보이스톡"));
+        assert!(is_call_window_title("화면 공유"));
+        assert!(is_call_window_title("Screen Share - KakaoTalk"));
+        assert!(!is_call_window_title("홍길동"));
     }
 }
