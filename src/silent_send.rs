@@ -1635,6 +1635,177 @@ pub(crate) fn probe_window_uia_texts_with_timeout(hwnd: HWND, timeout_ms: u64) -
     rx.recv_timeout(Duration::from_millis(timeout_ms)).ok()
 }
 
+static EMO_PROMO_DISMISS_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Strict structural + DPI-normalized geometric validator for KakaoTalk's sidebar
+/// Emoticon Shop promotional popup bubble (`MainWindow -> QQuickPopupItem -> FlatIconButton`).
+/// Rejects dialogs, context menus, settings panels, or any multi-control popup.
+pub(crate) fn is_emoticon_promo_popup(
+    main_rect: RECT,
+    popup_cls: &str,
+    popup_name: &str,
+    popup_rect: RECT,
+    child_count: usize,
+    btn_cls: &str,
+    btn_name: &str,
+    btn_rect: RECT,
+    emo_btn_rect: Option<RECT>,
+    scale: f64,
+) -> bool {
+    let sc = if scale.is_finite() && scale >= 0.5 { scale } else { 1.0 };
+    if popup_cls != "QQuickPopupItem" || !popup_name.trim().is_empty() {
+        return false;
+    }
+    if child_count != 1 || !btn_cls.starts_with("FlatIconButton") || !btn_name.trim().is_empty() {
+        return false;
+    }
+    let pw = (popup_rect.right - popup_rect.left) as f64 / sc;
+    let ph = (popup_rect.bottom - popup_rect.top) as f64 / sc;
+    if !(90.0..=340.0).contains(&pw) || !(24.0..=110.0).contains(&ph) || pw < ph * 1.5 {
+        return false;
+    }
+    let main_h = (main_rect.bottom - main_rect.top) as f64;
+    if main_h < 200.0 {
+        return false;
+    }
+    let left_off_dip = (popup_rect.left - main_rect.left) as f64 / sc;
+    if !(20.0..=150.0).contains(&left_off_dip) {
+        return false;
+    }
+    if (popup_rect.top as f64) < (main_rect.top as f64) + main_h * 0.45
+        || (popup_rect.bottom as f64) > (main_rect.bottom as f64) + 16.0 * sc
+    {
+        return false;
+    }
+    let bw = (btn_rect.right - btn_rect.left) as f64 / sc;
+    let bh = (btn_rect.bottom - btn_rect.top) as f64 / sc;
+    if !(8.0..=40.0).contains(&bw) || !(8.0..=40.0).contains(&bh) {
+        return false;
+    }
+    let popup_w_px = (popup_rect.right - popup_rect.left) as f64;
+    if (btn_rect.left as f64) < (popup_rect.left as f64) + popup_w_px * 0.60
+        || (btn_rect.right as f64) > (popup_rect.right as f64) + 6.0 * sc
+        || (btn_rect.top as f64) < (popup_rect.top as f64) - 6.0 * sc
+        || (btn_rect.bottom as f64) > (popup_rect.bottom as f64) + 6.0 * sc
+    {
+        return false;
+    }
+    if let Some(er) = emo_btn_rect {
+        let gap_dip = ((popup_rect.left - er.right) as f64 / sc).abs();
+        let v_overlap = popup_rect.top < er.bottom && popup_rect.bottom > er.top;
+        if gap_dip > 28.0 || !v_overlap {
+            return false;
+        }
+    }
+    true
+}
+
+/// Non-blocking 1-shot UIA dismissal of KakaoTalk's sidebar emoticon shop promo popup.
+/// Only runs when `main_hwnd` is actually visible (never steals focus while hidden in tray!)
+/// and inspects ONLY direct children of `MainWindow` (~1-3 items, never touches chat lists).
+pub(crate) fn dismiss_emoticon_promo_async(main_hwnd: HWND, base_dir: &Path) {
+    let hwnd_val = main_hwnd as usize;
+    if hwnd_val == 0 {
+        return;
+    }
+    if EMO_PROMO_DISMISS_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let base_dir_owned = base_dir.to_path_buf();
+    let spawn_res = thread::Builder::new()
+        .name("kl_emo_dismiss".to_string())
+        .spawn(move || {
+            struct FlightGuard;
+            impl Drop for FlightGuard {
+                fn drop(&mut self) {
+                    EMO_PROMO_DISMISS_IN_FLIGHT.store(false, Ordering::Release);
+                }
+            }
+            let _guard = FlightGuard;
+            let h = hwnd_val as HWND;
+            if unsafe { crate::IsWindow(h) == 0 || crate::IsWindowVisible(h) == 0 || crate::IsIconic(h) != 0 } {
+                return;
+            }
+            let hr_init = unsafe { crate::CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
+            if hr_init != 0 && hr_init != 1 {
+                return;
+            }
+            if let Some(uia) = UiaClient::create() {
+                if let Some(root) = uia.element_from_handle(h) {
+                    if let Some(main_rect) = root.bounding_rect() {
+                        let dpi = unsafe { crate::GetDpiForWindow(h) };
+                        let scale = if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 };
+                        let direct = uia.find_all(&root, TREE_SCOPE_CHILDREN);
+                        let popups: Vec<&UiaElem> = direct
+                            .iter()
+                            .filter(|el| el.class_name() == "QQuickPopupItem")
+                            .collect();
+                        if !popups.is_empty() {
+                            // Optional anchor lookup: only scan StackView's direct children (~12 items)
+                            let mut emo_btn_rect: Option<RECT> = None;
+                            for el in &direct {
+                                if el.class_name().starts_with("StackView") {
+                                    for ch in uia.find_all(el, TREE_SCOPE_CHILDREN) {
+                                        if ch.class_name() == "BottomIconButton" {
+                                            let nm = ch.name();
+                                            let lower = nm.to_ascii_lowercase();
+                                            if nm.contains("이모티콘") || lower.contains("emoticon") {
+                                                emo_btn_rect = ch.bounding_rect();
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            for popup in popups {
+                                let p_name = popup.name();
+                                let p_rect = match popup.bounding_rect() {
+                                    Some(r) => r,
+                                    None => continue,
+                                };
+                                let p_children = uia.find_all(popup, TREE_SCOPE_CHILDREN);
+                                if p_children.len() != 1 {
+                                    continue;
+                                }
+                                let btn = &p_children[0];
+                                let b_cls = btn.class_name();
+                                let b_name = btn.name();
+                                let b_rect = match btn.bounding_rect() {
+                                    Some(r) => r,
+                                    None => continue,
+                                };
+                                if is_emoticon_promo_popup(
+                                    main_rect,
+                                    "QQuickPopupItem",
+                                    &p_name,
+                                    p_rect,
+                                    p_children.len(),
+                                    &b_cls,
+                                    &b_name,
+                                    b_rect,
+                                    emo_btn_rect,
+                                    scale,
+                                ) && btn.invoke()
+                                {
+                                    log_line(
+                                        &base_dir_owned,
+                                        &format!("Auto-dismissed emoticon shop promo popup (main=0x{:X})", hwnd_val),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            unsafe { crate::CoUninitialize(); }
+        });
+    if spawn_res.is_err() {
+        EMO_PROMO_DISMISS_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1868,5 +2039,53 @@ mod tests {
         unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0); }
         let _ = hook_join.join();
         SILENT_SHARED_PTR.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn test_is_emoticon_promo_popup_matches_real_capture_and_rejects_legit_popups() {
+        // Real 175% DPI capture from Qt6 KakaoTalkUI 26.11.0
+        let mr = RECT { left: 2892, top: 758, right: 3641, bottom: 2020 };
+        let er = RECT { left: 2924, top: 1615, right: 2980, bottom: 1671 };
+        let pr = RECT { left: 2980, top: 1603, right: 3253, bottom: 1680 };
+        let br = RECT { left: 3216, top: 1610, right: 3248, bottom: 1642 };
+
+        assert!(is_emoticon_promo_popup(
+            mr,
+            "QQuickPopupItem",
+            "",
+            pr,
+            1,
+            "FlatIconButton_QMLTYPE_34",
+            "",
+            br,
+            Some(er),
+            1.75,
+        ));
+        // Also matches without emo_btn_rect fallback
+        assert!(is_emoticon_promo_popup(
+            mr,
+            "QQuickPopupItem",
+            "",
+            pr,
+            1,
+            "FlatIconButton_QMLTYPE_67",
+            "",
+            br,
+            None,
+            1.75,
+        ));
+
+        // Reject multi-child popups (dialogs, menus, settings)
+        assert!(!is_emoticon_promo_popup(mr, "QQuickPopupItem", "", pr, 2, "FlatIconButton_QMLTYPE_34", "", br, Some(er), 1.75));
+        // Reject named button or non-FlatIconButton
+        assert!(!is_emoticon_promo_popup(mr, "QQuickPopupItem", "", pr, 1, "FlatIconButton_QMLTYPE_34", "확인", br, Some(er), 1.75));
+        assert!(!is_emoticon_promo_popup(mr, "QQuickPopupItem", "", pr, 1, "AbstractButton_QMLTYPE_27", "", br, Some(er), 1.75));
+        // Reject popup in upper half of window (e.g. chat list menu / folder menu)
+        let upper_pr = RECT { left: 2980, top: 860, right: 3253, bottom: 937 };
+        let upper_br = RECT { left: 3216, top: 867, right: 3248, bottom: 899 };
+        assert!(!is_emoticon_promo_popup(mr, "QQuickPopupItem", "", upper_pr, 1, "FlatIconButton_QMLTYPE_34", "", upper_br, Some(er), 1.75));
+        // Reject popup far from emoticon button anchor
+        let shifted_er = RECT { left: 2924, top: 1850, right: 2980, bottom: 1906 };
+        assert!(!is_emoticon_promo_popup(mr, "QQuickPopupItem", "", pr, 1, "FlatIconButton_QMLTYPE_34", "", br, Some(shifted_er), 1.75));
     }
 }

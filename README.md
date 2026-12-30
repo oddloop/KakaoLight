@@ -33,6 +33,7 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
 - **하단 광고 제거 (`cover_bottom_banner` / `cover_mode`)**: 트레이 우클릭 → **`하단 광고 제거`**에서 재시작 없이 실시간 전환·저장할 수 있습니다.
   - **잘라내기 (`"crop"`, 기본)**: WebView2 광고 컨테이너(자식/소유 Qt 팝업, MOMENT/AdFit, Legacy/Intermediate D3D 렌더러)를 숨기고, `WS_CAPTION|WS_THICKFRAME`을 그대로 유지한 채 `DWMWA_NCRENDERING_POLICY(DWMNCRP_DISABLED)` + 클라이언트 정렬 `SetWindowRgn` + 100% 투명 액자 리사이즈 그립(owned `WS_POPUP|WS_EX_LAYERED`, `RGN_DIFF`)으로 하단 광고·유령 그림자·흰 테두리 없이 창 밑단만 깔끔하게 컷팅합니다. **고스트 윤곽선 리사이즈(`crop_ghost_resize`, 기본 ON)**로 8방향 크기 조절 드래그 중 흰 테두리·광고 번쩍임을 없애고, 창 이동·Snap Assist도 유지합니다. `block_webview2: true` 환경과 다중 창 0-pixel 커튼 복원과도 충돌 없이 동작합니다.
   - **덮기 (`"child"` / `"popup"`)**: 테마(다크/라이트)에 맞춘 `WS_CHILD` 커버로 하단 배너만 가려 창 그림자·하단 리사이즈·Snap Assist까지 모두 유지합니다.
+- **이모티콘 광고 팝업 자동 닫기 (`dismiss_emoticon_promo`, 기본 ON)**: 메인창 좌측 사이드바 `카카오 이모티콘샵` 버튼 옆에 반복적으로 뜨는 프로모션 말풍선(`QQuickPopupItem`)을 외부 UI Automation으로 감지해 메인창이 열릴 때 즉시 닫아줍니다. (숨김 상태에서는 포커스 뺏김 방지를 위해 동작하지 않으며, 일반 대화상자·메뉴는 구조·좌표 이중 검증으로 절대 건드리지 않습니다. 트레이 우클릭에서 실시간 ON/OFF 가능)
 
 ### 외부 경량화 & 메모리 관리
 - **Zero-Modification**: 카카오톡 설치 폴더를 단 1바이트도 건드리지 않고 공식 환경변수와 표준 Win32 API만 사용합니다.
@@ -107,6 +108,7 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
 | `cover_bottom_banner` | `false` | `true` 시 하단 광고 제거 활성화 (트레이 메뉴에서 실시간 전환·저장 가능) |
 | `cover_mode` | `"crop"` | `"crop"`(창 하단 컷팅 + 광고 WebView2 숨김) / `"child"`(덮기, 그림자·하단 리사이즈·스냅 유지) / `"popup"` |
 | `crop_ghost_resize` | `true` | `"crop"` 모드 8방향 크기 조절 시 반투명 윤곽선(고스트 프레임)으로 드래그해 리사이즈 중 흰 테두리·광고 번쩍임 제거 (`false` 시 초저지연 실시간 리사이즈) |
+| `dismiss_emoticon_promo` | `true` | 좌측 사이드바 `카카오 이모티콘샵` 옆 프로모션 광고 말풍선 팝업 자동 닫기 (트레이 메뉴에서 실시간 전환·저장 가능) |
 | `toggle_hotkey` | ``"Alt+`"`` | 전역 토글 단축키 (트레이 우클릭 `단축키 변경`으로 실시간 변경·저장 가능, `""`이면 비활성화) |
 | `silent_send_default` | `false` | `true` 시 채팅창 일반 `Enter`·`전송` 클릭을 기본 `조용히 보내기`로 리다이렉트 (`Ctrl+Enter` / `Shift+전송 클릭`으로 1회 일반 전송, `Shift+Enter` 줄바꿈) |
 | `disable_window_animations` | `true` | 카카오톡 창에만 DWM 최소화·복귀·열기 애니메이션을 꺼 즉반 스냅 유지 (타 앱 영향 없음) |

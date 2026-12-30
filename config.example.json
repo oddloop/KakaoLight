@@ -23,6 +23,7 @@
   "cover_bottom_banner": false,
   "cover_mode": "crop",
   "crop_ghost_resize": true,
+  "dismiss_emoticon_promo": true,
   "banner_height_dip": 100,
   "sidebar_width_dip": 68,
   "exclude_from_capture": false,

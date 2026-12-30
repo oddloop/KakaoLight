@@ -38,7 +38,7 @@ type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
 
-const VERSION_STR: &str = "2.9.0";
+const VERSION_STR: &str = "2.9.1";
 
 const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
@@ -830,6 +830,7 @@ struct Config {
     cover_bottom_banner: bool,
     cover_mode: String, // "crop" | "child" | "popup"
     crop_ghost_resize: bool, // Ghost outline resize on crop grip (0 resize flicker!)
+    dismiss_emoticon_promo: bool, // Auto-dismiss sidebar Emoticon Shop promo bubble via UIA
     banner_height_dip: u32,
     sidebar_width_dip: u32,
     exclude_from_capture: bool,
@@ -888,6 +889,7 @@ impl Default for Config {
             cover_bottom_banner: false,
             cover_mode: "crop".to_string(),
             crop_ghost_resize: true,
+            dismiss_emoticon_promo: true,
             banner_height_dip: 100,
             sidebar_width_dip: 68,
             exclude_from_capture: false,
@@ -965,6 +967,7 @@ fn load_config(base_dir: &Path) -> Config {
         if let Some(v) = m.get("cover_bottom_banner") { cfg.cover_bottom_banner = v == "true"; }
         if let Some(v) = m.get("cover_mode") { cfg.cover_mode = v.clone(); }
         if let Some(v) = m.get("crop_ghost_resize") { cfg.crop_ghost_resize = v == "true"; }
+        if let Some(v) = m.get("dismiss_emoticon_promo") { cfg.dismiss_emoticon_promo = v == "true"; }
         if let Some(v) = m.get("banner_height_dip").and_then(|x| x.parse().ok()) { cfg.banner_height_dip = v; }
         if let Some(v) = m.get("sidebar_width_dip").and_then(|x| x.parse().ok()) { cfg.sidebar_width_dip = v; }
         if let Some(v) = m.get("exclude_from_capture") { cfg.exclude_from_capture = v == "true"; }
@@ -5181,6 +5184,7 @@ const IDM_GAME_GUARD_AUTO: u32 = 1022;
 const IDM_GAME_GUARD_ALL: u32 = 1023;
 const IDM_GAME_GUARD_OFF: u32 = 1024;
 const IDM_TOGGLE_SYNC_GUARD: u32 = 1025;
+const IDM_TOGGLE_EMO_PROMO: u32 = 1026;
 const IDM_HOTKEY_PRESET_BASE: u32 = 1100;
 
 const HOTKEY_PRESETS: [&str; 12] = [
@@ -6076,6 +6080,7 @@ impl TrayIcon {
         hide_orig_tray: bool,
         cover_enabled: bool,
         crop_mode: bool,
+        dismiss_emoticon_promo: bool,
         silent_send_default: bool,
         auto_convert_heic_drop: bool,
         disable_window_animations: bool,
@@ -6116,6 +6121,7 @@ impl TrayIcon {
             let w_heic_drop = to_wide("HEIC → JPG 자동 변환 (드랍)");
             let w_no_anim = to_wide("창 애니메이션 끄기");
             let w_sync_guard = to_wide("동기화 먹통 자동 복구");
+            let w_emo_promo = to_wide("이모티콘 광고 팝업 자동 닫기");
             let w_reload = to_wide("트레이 아이콘 새로고침");
             let w_dir = to_wide("KakaoLight 폴더 열기");
             let w_restart = to_wide("카카오톡 재시작");
@@ -6231,6 +6237,12 @@ impl TrayIcon {
                 let w_ad_lbl = to_wide(ad_lbl);
                 AppendMenuW(hmenu, MF_POPUP, hsub_ad as usize, w_ad_lbl.as_ptr());
             }
+            AppendMenuW(
+                hmenu,
+                MF_STRING | if dismiss_emoticon_promo { MF_CHECKED } else { MF_UNCHECKED },
+                IDM_TOGGLE_EMO_PROMO as usize,
+                w_emo_promo.as_ptr(),
+            );
             let hsub_gg = CreatePopupMenu();
             if !hsub_gg.is_null() {
                 let w_gg_auto = to_wide("스마트 (독점·미감지 시 일시정지)");
@@ -7708,6 +7720,10 @@ fn watch_kakao(
     let mut last_orig_tray_rehide_log = Instant::now() - Duration::from_secs(120);
     let mut cover_enabled = cfg.cover_bottom_banner;
     let mut crop_mode = cfg.cover_mode.eq_ignore_ascii_case("crop");
+    let mut dismiss_emoticon_promo = cfg.dismiss_emoticon_promo;
+    let mut last_emo_promo_check = Instant::now() - Duration::from_secs(60);
+    let mut emo_promo_followup_at: Option<Instant> = None;
+    let mut prev_main_visible = false;
     let mut silent_send_default = cfg.silent_send_default;
     let mut auto_convert_heic_drop = cfg.auto_convert_heic_drop;
     let mut disable_window_animations = cfg.disable_window_animations;
@@ -8127,7 +8143,7 @@ fn watch_kakao(
             500
         } else if suppress_initial_show {
             100
-        } else if follow_up_probe_at.is_some() {
+        } else if follow_up_probe_at.is_some() || emo_promo_followup_at.is_some() {
             350
         } else if cover_enabled && watch_start.elapsed() < Duration::from_secs(20) {
             250
@@ -8340,6 +8356,7 @@ fn watch_kakao(
                             hide_orig_tray,
                             cover_enabled,
                             crop_mode,
+                            dismiss_emoticon_promo,
                             silent_send_default,
                             auto_convert_heic_drop,
                             disable_window_animations,
@@ -8540,6 +8557,20 @@ fn watch_kakao(
                             save_config_bool_field(base_dir, "sync_guard_enabled", next);
                             log_line(base_dir, &format!("Changed sync freeze auto-recovery guard -> {}", next));
                         }
+                        IDM_TOGGLE_EMO_PROMO => {
+                            dismiss_emoticon_promo = !dismiss_emoticon_promo;
+                            save_config_bool_field(base_dir, "dismiss_emoticon_promo", dismiss_emoticon_promo);
+                            log_line(base_dir, &format!("Changed emoticon promo auto-dismiss -> {}", dismiss_emoticon_promo));
+                            if dismiss_emoticon_promo && pid != 0 {
+                                let sc = scan_kakao_windows(pid);
+                                if let Some(mh) = sc.main_hwnd() {
+                                    if unsafe { IsWindowVisible(mh) != 0 && IsIconic(mh) == 0 } {
+                                        silent_send::dismiss_emoticon_promo_async(mh, base_dir);
+                                        last_emo_promo_check = Instant::now();
+                                    }
+                                }
+                            }
+                        }
                         IDM_RELOAD_ICON => {
                             if let Some(ref mut ti) = tray_icon {
                                 let fresh = load_config(base_dir);
@@ -8581,6 +8612,21 @@ fn watch_kakao(
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Instant 0ms emoticon promo dismissal right after hotkey/tray/show reveal (no 550ms tick wait!)
+        if dismiss_emoticon_promo
+            && pid != 0
+            && matches!(tray_act, TRAY_ACTION_HOTKEY | TRAY_ACTION_TOGGLE | TRAY_ACTION_SHOW_FORCE)
+        {
+            if let Some(mh) = scan_kakao_windows(pid).main_hwnd() {
+                if unsafe { IsWindowVisible(mh) != 0 && IsIconic(mh) == 0 } {
+                    silent_send::dismiss_emoticon_promo_async(mh, base_dir);
+                    last_emo_promo_check = Instant::now();
+                    emo_promo_followup_at = Some(Instant::now() + Duration::from_millis(550));
+                    prev_main_visible = true;
+                }
             }
         }
 
@@ -8780,10 +8826,35 @@ fn watch_kakao(
 
         let scan = scan_kakao_windows(pid);
         let logged_now = is_kakao_logged_in();
-        last_main_hidden = scan
+        let main_visible_now = scan
             .main_hwnd()
-            .map(|h| unsafe { IsWindowVisible(h) == 0 || IsIconic(h) != 0 })
+            .map(|h| unsafe { IsWindowVisible(h) != 0 && IsIconic(h) == 0 })
             .unwrap_or(false);
+        last_main_hidden = !main_visible_now;
+
+        // Auto-dismiss sidebar Emoticon Shop promo bubble ONLY when main window is actually
+        // visible (zero focus steal while hidden, zero idle polling!).
+        if dismiss_emoticon_promo && logged_now && main_visible_now {
+            if let Some(mh) = scan.main_hwnd() {
+                let just_revealed = !prev_main_visible;
+                let followup_due = emo_promo_followup_at.map(|t| Instant::now() >= t).unwrap_or(false);
+                if just_revealed {
+                    silent_send::dismiss_emoticon_promo_async(mh, base_dir);
+                    last_emo_promo_check = Instant::now();
+                    emo_promo_followup_at = Some(Instant::now() + Duration::from_millis(550));
+                } else if followup_due {
+                    silent_send::dismiss_emoticon_promo_async(mh, base_dir);
+                    last_emo_promo_check = Instant::now();
+                    emo_promo_followup_at = None;
+                } else if last_emo_promo_check.elapsed() >= Duration::from_secs(30) {
+                    silent_send::dismiss_emoticon_promo_async(mh, base_dir);
+                    last_emo_promo_check = Instant::now();
+                }
+            }
+        } else {
+            emo_promo_followup_at = None;
+        }
+        prev_main_visible = main_visible_now;
 
         // Detect external 2nd KakaoTalkUI.exe launch via zero-page-fault EnumProcesses diff!
         // (e.g. clicking a pinned Taskbar icon pointing to stock KakaoTalkUI.exe while main is hidden)
@@ -9222,8 +9293,8 @@ fn run_doctor(self_exe: &Path, base_dir: &Path, kakao_exe: &Path, cfg: &Config) 
     let inapp = read_inapp_theme_setting().unwrap_or_else(|| "UNKNOWN".to_string());
     lines.push(format!("Theme      : talkSetting.db={} | WinDark={} | EffectiveDark={}", inapp, is_windows_dark_mode(), resolve_effective_dark_mode()));
     lines.push(format!(
-        "Config     : wv2_block={} | font={} | disable_df={} | cover={}({}) | tray={}(chats={}, start_hidden={}, solo_notify={}, min_tray={}, no_flash={}, hide_orig={}, hotkey={}, silent_send={}, heic_drop={}, no_anim={}) | game_guard={}({}s/{}s) | sync_guard={} | idle={}s/{}s | auto_hooks={} | mi_reserve={} | mi_pod={}",
-        cfg.block_webview2, cfg.font_engine, cfg.disable_qml_distancefield, cfg.cover_bottom_banner, cfg.cover_mode,
+        "Config     : wv2_block={} | font={} | disable_df={} | cover={}({}) | emo_promo={} | tray={}(chats={}, start_hidden={}, solo_notify={}, min_tray={}, no_flash={}, hide_orig={}, hotkey={}, silent_send={}, heic_drop={}, no_anim={}) | game_guard={}({}s/{}s) | sync_guard={} | idle={}s/{}s | auto_hooks={} | mi_reserve={} | mi_pod={}",
+        cfg.block_webview2, cfg.font_engine, cfg.disable_qml_distancefield, cfg.cover_bottom_banner, cfg.cover_mode, cfg.dismiss_emoticon_promo,
         cfg.tray_icon_enabled, cfg.tray_toggle_chats, cfg.start_hidden, cfg.solo_chat_on_notify, cfg.minimize_to_tray, cfg.suppress_taskbar_flash, cfg.hide_original_tray, cfg.toggle_hotkey, cfg.silent_send_default, cfg.auto_convert_heic_drop, cfg.disable_window_animations,
         cfg.fullscreen_game_pause, cfg.fullscreen_pause_delay_sec, cfg.fullscreen_resume_delay_sec,
         cfg.sync_guard_enabled,
