@@ -186,7 +186,7 @@ pub fn is_process_alive(pid: DWORD) -> bool {
     }
 }
 
-fn process_exe_basename_lower(pid: DWORD) -> String {
+pub(crate) fn process_exe_basename_lower(pid: DWORD) -> String {
     if pid == 0 {
         return String::new();
     }

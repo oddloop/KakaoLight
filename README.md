@@ -26,6 +26,10 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
   - **스마트 (`"auto"`, 기본)**: Windows 공식 `SHQueryUserNotificationState()`로 **진짜 독점 전체화면(`D3D_FULL_SCREEN`)** 또는 **순정 카톡 자체 감지기가 놓친 전체화면 사각지대**(오버레이·`WS_BORDER` 등)를 감지하면 `KakaoTalkUI.exe`를 `WM_CLOSE`로 깔끔히 일시정지해 게임 튕김 0%·모바일 100% 알림 양보를 보장하고, 게임 종료 시 트레이로 조용히 자동 복귀합니다. 정상 감지되는 테두리 없는 창모드 게임이나 브라우저·영상 플레이어 전체화면에서는 카톡을 끄지 않습니다.
   - **강력 (`"all"`)**: 브라우저·영상 플레이어·오피스를 제외한 모든 전체화면 게임(독점 + 테두리 없는 창모드)에서 자동 일시정지합니다.
   - 보이스톡/페이스톡 통화 중이거나 로그아웃 상태에서는 절대 자동 일시정지하지 않으며, 일시정지 중에도 단축키(``Alt+` ``)·트레이 클릭·`kakaotalk://` 링크로 즉시 깨울 수 있습니다.
+- **동기화 먹통 자동 복구 (`sync_guard_enabled`, 기본 ON)**: 절전 복귀·잠금 해제·Wi-Fi↔이더넷 경로 전환 등으로 카카오톡 UI는 살아 있는데 실시간 채팅(LOCO)만 좀비 소켓 상태로 멈추는 현상을 무변조(Zero-Mod)로 자동 감지·복구합니다.
+  - Windows `NotifyRouteChange`·`NotifyAddrChange`·`WM_POWERBROADCAST`·`WM_WTSSESSION_CHANGE` 이벤트 수신 시 유휴 `EcoQoS`를 즉시 해제해 카톡 자체 재연결을 우선 보장합니다.
+  - 그럼에도 ① `"대화내용을 불러오는 중 입니다."` 토스트가 15초 이상 고착되거나, ② 끊긴 로컬 IP에 묶인 좀비 TCP 소켓이 25초 이상 유지되거나, ③ 온라인 로그인 상태에서 LOCO 소켓이 60초 이상 끊기거나, ④ 네트워크 전환·절전 복귀 후 35초가 지나도 이전 LOCO 소켓이 갱신되지 않으면(백그라운드 대기 후) `WM_CLOSE` WAL-안전 재시작으로 자동 복구합니다.
+  - 통화(보이스톡/페이스톡/라이브톡/화면공유) 중·로그아웃 상태·서버 실제 장애 시에는 절대 재시작하지 않으며, 5분 쿨다운·시간당 최대 3회 제한으로 무한 재시작을 원천 차단합니다. 트레이 우클릭 → **`동기화 먹통 자동 복구`**로 실시간 ON/OFF 가능합니다.
 - **하단 광고 제거 (`cover_bottom_banner` / `cover_mode`)**: 트레이 우클릭 → **`하단 광고 제거`**에서 재시작 없이 실시간 전환·저장할 수 있습니다.
   - **잘라내기 (`"crop"`, 기본)**: WebView2 광고 컨테이너(자식/소유 Qt 팝업, MOMENT/AdFit, Legacy/Intermediate D3D 렌더러)를 숨기고, `WS_CAPTION|WS_THICKFRAME`을 그대로 유지한 채 `DWMWA_NCRENDERING_POLICY(DWMNCRP_DISABLED)` + 클라이언트 정렬 `SetWindowRgn` + 100% 투명 액자 리사이즈 그립(owned `WS_POPUP|WS_EX_LAYERED`, `RGN_DIFF`)으로 하단 광고·유령 그림자·흰 테두리 없이 창 밑단만 깔끔하게 컷팅합니다. **고스트 윤곽선 리사이즈(`crop_ghost_resize`, 기본 ON)**로 8방향 크기 조절 드래그 중 흰 테두리·광고 번쩍임을 없애고, 창 이동·Snap Assist도 유지합니다. `block_webview2: true` 환경과 다중 창 0-pixel 커튼 복원과도 충돌 없이 동작합니다.
   - **덮기 (`"child"` / `"popup"`)**: 테마(다크/라이트)에 맞춘 `WS_CHILD` 커버로 하단 배너만 가려 창 그림자·하단 리사이즈·Snap Assist까지 모두 유지합니다.
@@ -109,6 +113,7 @@ Qt6 기반 Windows PC 카카오톡(`KakaoTalkUI.exe`)을 **설치 파일 무변�
 | `fullscreen_game_pause` | `"auto"` | 전체화면 게임 가드 모드: `"auto"`(독점 FSE·카톡 미감지 사각지대 시 자동 일시정지) / `"all"`(모든 전체화면 게임 일시정지) / `"off"` |
 | `fullscreen_pause_delay_sec` | `4` | 전체화면 게임 감지 후 자동 일시정지까지 연속 대기 시간(초, 스플래시·Alt+Tab 오작동 방지) |
 | `fullscreen_resume_delay_sec` | `3` | 게임 종료 후 트레이로 조용히 자동 복귀하기까지 대기 시간(초; 게임 프로세스 유지 중 짧은 Alt+Tab은 20초 유예) |
+| `sync_guard_enabled` | `true` | 절전 복귀·네트워크 전환·무한 `"대화내용을 불러오는 중"` 고착 시 좀비 LOCO 동기화를 자동 감지해 WAL-안전 복구 |
 | `start_hidden` | `true` | 로그인 상태에서 시작 시 트레이로 숨겨 기동 |
 | `solo_chat_on_notify` | `true` | 알림 클릭으로 채팅창 열 때 메인창 자동 팝업 억제 |
 | `minimize_to_tray` | `true` | 메인창 최소화 시 트레이로 숨김 |

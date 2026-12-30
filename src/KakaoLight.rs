@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{c_void, OsStr, OsString};
 use std::fs::{self, OpenOptions};
@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod game_guard;
 mod heic_drop;
 mod silent_send;
+mod sync_guard;
 
 type HANDLE = *mut c_void;
 type HWND = *mut c_void;
@@ -37,7 +38,7 @@ type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
 
-const VERSION_STR: &str = "2.8.0";
+const VERSION_STR: &str = "2.9.0";
 
 const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
@@ -160,6 +161,13 @@ const WM_RBUTTONUP: UINT = 0x0205;
 const WM_MOUSEWHEEL: UINT = 0x020A;
 const WM_MOUSEHWHEEL: UINT = 0x020E;
 const WM_CAPTURECHANGED: UINT = 0x0215;
+const WM_POWERBROADCAST: UINT = 0x0218;
+const PBT_APMSUSPEND: WPARAM = 0x0004;
+const PBT_APMRESUMESUSPEND: WPARAM = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: WPARAM = 0x0012;
+const WM_WTSSESSION_CHANGE: UINT = 0x02B1;
+const WTS_SESSION_UNLOCK: WPARAM = 0x0008;
+const NOTIFY_FOR_THIS_SESSION: DWORD = 0;
 const WM_DPICHANGED: UINT = 0x02E0;
 const VK_ESCAPE: i32 = 0x1B;
 const WM_HOTKEY: UINT = 0x0312;
@@ -492,6 +500,13 @@ extern "system" {
 #[link(name = "psapi")]
 extern "system" {
     fn EmptyWorkingSet(h: HANDLE) -> BOOL;
+    fn EnumProcesses(lpid_process: *mut DWORD, cb: DWORD, lpcb_needed: *mut DWORD) -> BOOL;
+}
+
+#[link(name = "wtsapi32")]
+extern "system" {
+    fn WTSRegisterSessionNotification(h_wnd: HWND, dw_flags: DWORD) -> BOOL;
+    fn WTSUnRegisterSessionNotification(h_wnd: HWND) -> BOOL;
 }
 
 #[link(name = "dwmapi")]
@@ -835,6 +850,8 @@ struct Config {
     fullscreen_game_pause: String,
     fullscreen_pause_delay_sec: u64,
     fullscreen_resume_delay_sec: u64,
+    // Sync freeze / zombie LOCO auto-recovery guard v2.9
+    sync_guard_enabled: bool,
     // Idle memory lifecycle (gentler defaults)
     idle_trim_enabled: bool,
     idle_trim_delay_sec: u64,
@@ -889,6 +906,7 @@ impl Default for Config {
             fullscreen_game_pause: "auto".to_string(),
             fullscreen_pause_delay_sec: 4,
             fullscreen_resume_delay_sec: 3,
+            sync_guard_enabled: true,
             idle_trim_enabled: true,
             idle_trim_delay_sec: 45,
             idle_trim_reapply_sec: 600,
@@ -965,6 +983,7 @@ fn load_config(base_dir: &Path) -> Config {
         if let Some(v) = m.get("fullscreen_game_pause") { cfg.fullscreen_game_pause = v.clone(); }
         if let Some(v) = m.get("fullscreen_pause_delay_sec").and_then(|x| x.parse().ok()) { cfg.fullscreen_pause_delay_sec = v; }
         if let Some(v) = m.get("fullscreen_resume_delay_sec").and_then(|x| x.parse().ok()) { cfg.fullscreen_resume_delay_sec = v; }
+        if let Some(v) = m.get("sync_guard_enabled") { cfg.sync_guard_enabled = v == "true"; }
         if let Some(v) = m.get("idle_trim_enabled") { cfg.idle_trim_enabled = v == "true"; }
         if let Some(v) = m.get("idle_trim_delay_sec").and_then(|x| x.parse().ok()) { cfg.idle_trim_delay_sec = v; }
         if let Some(v) = m.get("idle_trim_reapply_sec").and_then(|x| x.parse().ok()) { cfg.idle_trim_reapply_sec = v; }
@@ -1686,12 +1705,97 @@ fn find_descendant_wv2_pids(root_pid: DWORD) -> Vec<DWORD> {
     result
 }
 
+/// Zero-page-fault PID watcher using psapi!EnumProcesses (8 KB stack buffer, ~15us/poll).
+/// Replaces repeated CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) calls in the hot watcher
+/// loop (which allocated/mapped ~1-2 MB per poll and caused ~550 page faults/sec while idle!).
+/// Only queries QueryFullProcessImageNameW for brand-new PIDs not seen on the previous tick.
+struct FastPidWatcher {
+    known_pids: HashSet<DWORD>,
+    cur_pids: HashSet<DWORD>,
+    kakao_pids: Vec<DWORD>,
+    initialized: bool,
+}
+
+impl FastPidWatcher {
+    fn new() -> Self {
+        Self {
+            known_pids: HashSet::with_capacity(512),
+            cur_pids: HashSet::with_capacity(512),
+            kakao_pids: Vec::with_capacity(4),
+            initialized: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.known_pids.clear();
+        self.cur_pids.clear();
+        self.kakao_pids.clear();
+        self.initialized = false;
+    }
+
+    fn poll_kakao_pids(&mut self) -> &[DWORD] {
+        let mut buf = [0u32; 2048];
+        let mut needed: DWORD = 0;
+        let ok = unsafe {
+            EnumProcesses(
+                buf.as_mut_ptr(),
+                (buf.len() * std::mem::size_of::<DWORD>()) as DWORD,
+                &mut needed,
+            ) != 0
+        };
+        if !ok {
+            self.kakao_pids.clear();
+            for (p, _) in list_processes_by_name("kakaotalkui.exe") {
+                self.kakao_pids.push(p);
+            }
+            return &self.kakao_pids;
+        }
+        let count = ((needed as usize) / std::mem::size_of::<DWORD>()).min(buf.len());
+        let slice = &buf[..count];
+        self.cur_pids.clear();
+
+        if !self.initialized {
+            self.known_pids.clear();
+            self.kakao_pids.clear();
+            for &p in slice {
+                if p == 0 {
+                    continue;
+                }
+                self.cur_pids.insert(p);
+                if self.known_pids.insert(p) && game_guard::process_exe_basename_lower(p) == "kakaotalkui.exe" {
+                    self.kakao_pids.push(p);
+                }
+            }
+            self.initialized = true;
+            return &self.kakao_pids;
+        }
+
+        for &p in slice {
+            if p == 0 {
+                continue;
+            }
+            self.cur_pids.insert(p);
+            if !self.known_pids.contains(&p) {
+                self.known_pids.insert(p);
+                if game_guard::process_exe_basename_lower(p) == "kakaotalkui.exe" && !self.kakao_pids.contains(&p) {
+                    self.kakao_pids.push(p);
+                }
+            }
+        }
+        let cur = &self.cur_pids;
+        self.known_pids.retain(|p| cur.contains(p));
+        self.kakao_pids.retain(|p| cur.contains(p));
+        &self.kakao_pids
+    }
+}
+
 struct WindowScan {
     pid: DWORD,
     any_active_visible: bool,
     exact_main_hwnd: Option<HWND>,
     prefix_main_hwnd: Option<HWND>,
     qt_tray_hwnd: Option<HWND>,
+    loading_toast_hwnd: Option<HWND>,
     all_hwnds: Vec<HWND>,
     z_counter: usize,
     visible_user_windows: Vec<(HWND, usize)>,
@@ -1747,6 +1851,16 @@ extern "system" fn enum_win_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
         let vis = IsWindowVisible(hwnd) != 0;
         let iconic = IsIconic(hwnd) != 0;
+        if vis
+            && !iconic
+            && scan.loading_toast_hwnd.is_none()
+            && cls.contains("QWindowToolSaveBits")
+            && ttl == "KakaoTalkUI"
+            && (120..=700).contains(&w)
+            && (20..=120).contains(&h)
+        {
+            scan.loading_toast_hwnd = Some(hwnd);
+        }
         if vis && !iconic && w > 180 && h > 150 {
             scan.any_active_visible = true;
             let style = GetWindowLongW(hwnd, GWL_STYLE) as DWORD;
@@ -1787,6 +1901,7 @@ fn scan_kakao_windows(pid: DWORD) -> WindowScan {
         exact_main_hwnd: None,
         prefix_main_hwnd: None,
         qt_tray_hwnd: None,
+        loading_toast_hwnd: None,
         all_hwnds: Vec::new(),
         z_counter: 0,
         visible_user_windows: Vec::new(),
@@ -1895,9 +2010,11 @@ fn clean_webview2_bloat_dirs(base_dir: &Path) {
     }
 }
 
-// Graceful SQLCipher WAL-safe shutdown: WM_CLOSE -> wait 4s -> TerminateProcess fallback
+// Graceful SQLCipher WAL-safe shutdown: WM_CLOSE -> wait 4s -> TerminateProcess fallback + settle
 fn stop_existing_kakao_gracefully(base_dir: &Path) {
+    let mut stopped_any = false;
     for (pid, _) in list_processes_by_name("kakaotalkui.exe") {
+        stopped_any = true;
         let scan = scan_kakao_windows(pid);
         for hwnd in &scan.all_hwnds {
             unsafe {
@@ -1924,6 +2041,18 @@ fn stop_existing_kakao_gracefully(base_dir: &Path) {
                 }
                 CloseHandle(h);
             }
+        }
+    }
+    if stopped_any {
+        // Brief settle window so SQLCipher WAL/SHM locks, single-instance mutex, and any
+        // WER shutdown teardown finish cleanly before a replacement KakaoTalkUI spawns.
+        let settle_start = Instant::now();
+        thread::sleep(Duration::from_millis(450));
+        while settle_start.elapsed() < Duration::from_millis(2000) {
+            if list_processes_by_name("kakaotalkui.exe").is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
         }
     }
 }
@@ -5051,6 +5180,7 @@ const IDM_HOTKEY_DISABLE: u32 = 1021;
 const IDM_GAME_GUARD_AUTO: u32 = 1022;
 const IDM_GAME_GUARD_ALL: u32 = 1023;
 const IDM_GAME_GUARD_OFF: u32 = 1024;
+const IDM_TOGGLE_SYNC_GUARD: u32 = 1025;
 const IDM_HOTKEY_PRESET_BASE: u32 = 1100;
 
 const HOTKEY_PRESETS: [&str; 12] = [
@@ -5074,6 +5204,9 @@ static SHELL_HOOK_KAKAO_PID: AtomicUsize = AtomicUsize::new(0);
 static SUPPRESS_FLASH_ENABLED: AtomicBool = AtomicBool::new(true);
 static PENDING_FLASH_HWND: AtomicUsize = AtomicUsize::new(0);
 static HOTKEY_CAPTURE_OPEN: AtomicBool = AtomicBool::new(false);
+static POWER_SUSPENDED_FLAG: AtomicBool = AtomicBool::new(false);
+static POWER_RESUMED_FLAG: AtomicBool = AtomicBool::new(false);
+static SESSION_UNLOCKED_FLAG: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static TRAY_PENDING_ACTION: Cell<u32> = Cell::new(TRAY_ACTION_NONE);
@@ -5165,6 +5298,20 @@ extern "system" fn tray_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: 
     }
     if msg == WM_APP_SHOW_FORCE {
         TRAY_PENDING_ACTION.with(|c| c.set(TRAY_ACTION_SHOW_FORCE));
+        return 0;
+    }
+    if msg == WM_POWERBROADCAST {
+        if wparam == PBT_APMSUSPEND {
+            POWER_SUSPENDED_FLAG.store(true, Ordering::Release);
+        } else if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND {
+            POWER_RESUMED_FLAG.store(true, Ordering::Release);
+        }
+        return 1;
+    }
+    if msg == WM_WTSSESSION_CHANGE {
+        if wparam == WTS_SESSION_UNLOCK {
+            SESSION_UNLOCKED_FLAG.store(true, Ordering::Release);
+        }
         return 0;
     }
     if msg == WM_APP_TRAY {
@@ -5659,6 +5806,7 @@ struct TrayIcon {
     owns_icon: bool,
     added: bool,
     shell_hooked: bool,
+    wts_registered: bool,
     hotkey_registered: bool,
     hotkey_spec: String,
     hotkey_parsed: Option<(UINT, UINT)>,
@@ -5725,6 +5873,7 @@ impl TrayIcon {
             if !shell_hooked {
                 log_line(base_dir, &format!("Failed to register SHELLHOOK window on create (err={})", GetLastError()));
             }
+            let wts_registered = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
             let hotkey_parsed = parse_hotkey_spec(hotkey_spec);
             let mut hotkey_registered = false;
             if let Some((mods, vk)) = hotkey_parsed {
@@ -5742,6 +5891,7 @@ impl TrayIcon {
                 owns_icon,
                 added: false,
                 shell_hooked,
+                wts_registered,
                 hotkey_registered,
                 hotkey_spec: hotkey_spec.trim().to_string(),
                 hotkey_parsed,
@@ -5918,6 +6068,7 @@ impl TrayIcon {
         any_shown: bool,
         game_paused: bool,
         game_pause_mode: game_guard::GamePauseMode,
+        sync_guard_enabled: bool,
         toggle_chats: bool,
         solo_chat_on_notify: bool,
         minimize_to_tray: bool,
@@ -5964,6 +6115,7 @@ impl TrayIcon {
             let w_silent_send = to_wide("기본 조용히 보내기");
             let w_heic_drop = to_wide("HEIC → JPG 자동 변환 (드랍)");
             let w_no_anim = to_wide("창 애니메이션 끄기");
+            let w_sync_guard = to_wide("동기화 먹통 자동 복구");
             let w_reload = to_wide("트레이 아이콘 새로고침");
             let w_dir = to_wide("KakaoLight 폴더 열기");
             let w_restart = to_wide("카카오톡 재시작");
@@ -6129,6 +6281,12 @@ impl TrayIcon {
                 IDM_TOGGLE_NO_ANIM as usize,
                 w_no_anim.as_ptr(),
             );
+            AppendMenuW(
+                hmenu,
+                MF_STRING | if sync_guard_enabled { MF_CHECKED } else { MF_UNCHECKED },
+                IDM_TOGGLE_SYNC_GUARD as usize,
+                w_sync_guard.as_ptr(),
+            );
             AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
             AppendMenuW(hmenu, MF_STRING, IDM_RELOAD_ICON as usize, w_reload.as_ptr());
             AppendMenuW(hmenu, MF_STRING, IDM_OPEN_DIR as usize, w_dir.as_ptr());
@@ -6164,6 +6322,10 @@ impl Drop for TrayIcon {
             if self.shell_hooked && !self.hwnd.is_null() {
                 DeregisterShellHookWindow(self.hwnd);
                 self.shell_hooked = false;
+            }
+            if self.wts_registered && !self.hwnd.is_null() {
+                WTSUnRegisterSessionNotification(self.hwnd);
+                self.wts_registered = false;
             }
             if self.added {
                 let nid = self.build_nid(0);
@@ -7519,6 +7681,8 @@ fn watch_kakao(
 
     let reg_proto_watch = if cfg.auto_repair_hooks { RegWatch::new(r"Software\Classes\kakaotalk", true) } else { None };
     let reg_run_watch = if cfg.auto_repair_hooks { RegWatch::new(r"Software\Microsoft\Windows\CurrentVersion\Run", false) } else { None };
+    let mut net_watch = sync_guard::NetChangeWatch::new();
+    let mut pid_watcher = FastPidWatcher::new();
 
     trim_self();
 
@@ -7530,6 +7694,8 @@ fn watch_kakao(
     let mut last_probe = Instant::now() - Duration::from_secs(10);
     let mut last_tray_toggle = Instant::now() - Duration::from_secs(10);
     let mut last_guard_check = Instant::now() - Duration::from_secs(10);
+    let mut last_sync_check = Instant::now() - Duration::from_secs(10);
+    let mut sync_check_urgent = false;
     let mut follow_up_probe_at: Option<Instant> = None;
     let mut logged_cover_mode = false;
     let mut toggle_chats = cfg.tray_toggle_chats;
@@ -7550,6 +7716,7 @@ fn watch_kakao(
         cfg.fullscreen_pause_delay_sec,
         cfg.fullscreen_resume_delay_sec,
     );
+    let mut sync_guard = sync_guard::SyncGuardMachine::new(cfg.sync_guard_enabled);
     let mut silent_send: Option<silent_send::SilentSendHandle> = None;
     let mut heic_drop: Option<heic_drop::HeicDropHandle> = None;
     let mut last_solo_suppressed = 0usize;
@@ -7772,6 +7939,8 @@ fn watch_kakao(
                     } else {
                         game_guard.on_resumed(now_ms, $show_window);
                     }
+                    pid_watcher.reset();
+                    sync_guard.on_kakao_restarted(now_ms, false);
                     if let Some(ref mut ti) = tray_icon {
                         ti.set_tooltip("KakaoLight");
                     }
@@ -7789,8 +7958,152 @@ fn watch_kakao(
         }};
     }
 
+    macro_rules! recover_kakao_from_sync_freeze {
+        ($show_window:expr, $reason:expr) => {{
+            let prev_pid = pid;
+            let now_ms = unsafe { GetTickCount64() };
+            let hide_recover = !$show_window;
+            log_line(
+                base_dir,
+                &format!(
+                    "Sync guard recovering frozen KakaoTalkUI (prev_pid={}, reason={}, restore_visible={})",
+                    prev_pid, $reason, $show_window
+                ),
+            );
+            if prev_pid != 0 {
+                restore_stashed_chats_immediately(&mut stashed_chats, base_dir, prev_pid, &cover_thread);
+                save_stashed_chats(base_dir, prev_pid, &[]);
+                if disable_window_animations {
+                    apply_dwm_no_anim_all(prev_pid, false);
+                }
+                if is_throttled {
+                    set_eco_qos(prev_pid, false);
+                    for wv in find_descendant_wv2_pids(prev_pid) {
+                        set_eco_qos(wv, false);
+                    }
+                    is_throttled = false;
+                }
+            }
+            if let Some(ss) = silent_send.take() {
+                ss.stop();
+            }
+            if let Some(hd) = heic_drop.take() {
+                hd.stop();
+            }
+            for hk in idle_hooks.drain(..) {
+                unsafe { UnhookWinEvent(hk); }
+            }
+            if let Some(ct) = cover_thread.take() {
+                ct.stop();
+            }
+            SHELL_HOOK_KAKAO_PID.store(0, Ordering::Release);
+            if !h_proc.is_null() {
+                unsafe { CloseHandle(h_proc); }
+                h_proc = ptr::null_mut();
+            }
+            stop_existing_kakao_gracefully(base_dir);
+            pid = 0;
+            hidden_orig_tray_hwnd = ptr::null_mut();
+            hidden_since = None;
+            follow_up_probe_at = None;
+            logged_cover_mode = false;
+            seen_extra_kakao_pids.clear();
+            pid_watcher.reset();
+
+            match spawn_kakao_process(cfg, base_dir, kakao_root, kakao_exe, &[], hide_recover, with_webview, unsafe_qsg) {
+                Ok(child) => {
+                    let new_pid = child.id();
+                    let new_h = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, new_pid) };
+                    if !new_h.is_null() {
+                        pid = new_pid;
+                        h_proc = new_h;
+                        suppress_initial_show = hide_recover;
+                        last_main_hidden = hide_recover;
+                        pending_manual_show_until = if $show_window {
+                            Some(Instant::now() + Duration::from_secs(14))
+                        } else {
+                            None
+                        };
+                        watch_start = Instant::now();
+                        last_orig_tray_hide_at = Instant::now() - Duration::from_secs(60);
+                        SHELL_HOOK_KAKAO_PID.store(pid as usize, Ordering::Release);
+
+                        let need_et = cover_enabled
+                            || solo_chat_on_notify
+                            || minimize_to_tray
+                            || toggle_chats
+                            || disable_window_animations
+                            || suppress_initial_show
+                            || tray_icon.is_some();
+                        if need_et {
+                            let init_dark = if cover_enabled { resolve_effective_dark_mode() } else { true };
+                            cover_thread = CoverThreadHandle::spawn(pid, cfg, init_dark, wake_event, suppress_initial_show);
+                            if let Some(ref ct) = cover_thread {
+                                ct.shared.enabled.store(cover_enabled, Ordering::Release);
+                                ct.shared.crop_mode.store(crop_mode, Ordering::Release);
+                                ct.shared.solo_chat_on_notify.store(solo_chat_on_notify, Ordering::Release);
+                                ct.shared.minimize_to_tray.store(minimize_to_tray, Ordering::Release);
+                                ct.shared.disable_window_animations.store(disable_window_animations, Ordering::Release);
+                            }
+                        } else if cfg.idle_trim_enabled {
+                            unsafe {
+                                let h1 = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, ptr::null_mut(), idle_wake_event_cb, pid, 0, WINEVENT_OUTOFCONTEXT);
+                                if !h1.is_null() { idle_hooks.push(h1); }
+                                let h2 = SetWinEventHook(EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND, ptr::null_mut(), idle_wake_event_cb, pid, 0, WINEVENT_OUTOFCONTEXT);
+                                if !h2.is_null() { idle_hooks.push(h2); }
+                                let h3 = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, ptr::null_mut(), idle_wake_event_cb, pid, 0, WINEVENT_OUTOFCONTEXT);
+                                if !h3.is_null() { idle_hooks.push(h3); }
+                            }
+                        }
+
+                        let init_scan = scan_kakao_windows(pid);
+                        if disable_window_animations {
+                            for &h in &init_scan.all_hwnds {
+                                apply_dwm_no_anim_if_qwindow(h, true);
+                            }
+                        }
+                        if suppress_flash {
+                            stop_flash_all_kakao_windows(pid);
+                        }
+                        if silent_send_default {
+                            silent_send = silent_send::SilentSendHandle::spawn(
+                                pid,
+                                base_dir,
+                                init_scan.main_hwnd().unwrap_or(ptr::null_mut()),
+                            );
+                        }
+                        if auto_convert_heic_drop {
+                            heic_drop = heic_drop::HeicDropHandle::spawn(pid, base_dir);
+                            if heic_drop.is_some() {
+                                log_line(base_dir, &format!("Enabled HEIC->JPG auto-convert on drop (pid={})", pid));
+                            }
+                        }
+                        sync_guard.on_kakao_restarted(now_ms, true);
+                        log_line(
+                            base_dir,
+                            &format!(
+                                "Sync guard recovered KakaoTalkUI (new_pid={}, hidden={}, reason={}, count={})",
+                                pid,
+                                hide_recover,
+                                $reason,
+                                sync_guard.total_recoveries()
+                            ),
+                        );
+                    } else {
+                        log_line(base_dir, &format!("Sync guard spawned KakaoTalkUI (pid={}) but OpenProcess failed", new_pid));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    log_line(base_dir, &format!("Sync guard failed to relaunch KakaoTalkUI: {}", e));
+                    break;
+                }
+            }
+        }};
+    }
+
     loop {
-        let mut wait_handles: Vec<HANDLE> = Vec::with_capacity(4);
+        let mut wait_handles: Vec<HANDLE> = Vec::with_capacity(6);
         let proc_idx = if !h_proc.is_null() {
             let i = wait_handles.len() as DWORD;
             wait_handles.push(h_proc);
@@ -7807,6 +8120,8 @@ fn watch_kakao(
         };
         let proto_idx = reg_proto_watch.as_ref().map(|w| { let i = wait_handles.len() as DWORD; wait_handles.push(w.hevent); i });
         let run_idx = reg_run_watch.as_ref().map(|w| { let i = wait_handles.len() as DWORD; wait_handles.push(w.hevent); i });
+        let net_route_idx = net_watch.as_ref().and_then(|w| w.route_handle()).map(|h| { let i = wait_handles.len() as DWORD; wait_handles.push(h); i });
+        let net_addr_idx = net_watch.as_ref().and_then(|w| w.addr_handle()).map(|h| { let i = wait_handles.len() as DWORD; wait_handles.push(h); i });
 
         let timeout_ms: DWORD = if game_guard.is_paused() || game_guard.has_pending_transition() {
             500
@@ -7845,8 +8160,65 @@ fn watch_kakao(
             if let Some(ref w) = reg_proto_watch { w.arm(); }
             last_repair = Instant::now();
         }
+        if Some(wr) == net_route_idx.map(|i| WAIT_OBJECT_0 + i) {
+            if let Some(ref mut nw) = net_watch {
+                nw.arm_route();
+            }
+            sync_check_urgent = true;
+            if pid != 0 && is_throttled {
+                set_eco_qos(pid, false);
+                for wv in find_descendant_wv2_pids(pid) {
+                    set_eco_qos(wv, false);
+                }
+                is_throttled = false;
+            }
+            hidden_since = None;
+        }
+        if Some(wr) == net_addr_idx.map(|i| WAIT_OBJECT_0 + i) {
+            if let Some(ref mut nw) = net_watch {
+                nw.arm_addr();
+            }
+            sync_check_urgent = true;
+            if pid != 0 && is_throttled {
+                set_eco_qos(pid, false);
+                for wv in find_descendant_wv2_pids(pid) {
+                    set_eco_qos(wv, false);
+                }
+                is_throttled = false;
+            }
+            hidden_since = None;
+        }
 
         pump_messages();
+
+        // Handle OS power suspend/resume & session unlock events (unthrottle KakaoTalkUI during reconnect!)
+        if POWER_SUSPENDED_FLAG.swap(false, Ordering::AcqRel) {
+            sync_guard.on_power_suspend(unsafe { GetTickCount64() });
+        }
+        if POWER_RESUMED_FLAG.swap(false, Ordering::AcqRel) {
+            let now_ms = unsafe { GetTickCount64() };
+            sync_guard.on_power_resume(now_ms);
+            sync_check_urgent = true;
+            if pid != 0 && is_throttled {
+                set_eco_qos(pid, false);
+                for wv in find_descendant_wv2_pids(pid) {
+                    set_eco_qos(wv, false);
+                }
+                is_throttled = false;
+            }
+            hidden_since = None;
+        }
+        if SESSION_UNLOCKED_FLAG.swap(false, Ordering::AcqRel) {
+            sync_check_urgent = true;
+            if pid != 0 && is_throttled {
+                set_eco_qos(pid, false);
+                for wv in find_descendant_wv2_pids(pid) {
+                    set_eco_qos(wv, false);
+                }
+                is_throttled = false;
+            }
+            hidden_since = None;
+        }
 
         // Handle pending custom proxy tray icon actions
         let tray_act = TRAY_PENDING_ACTION.with(|c| c.replace(TRAY_ACTION_NONE));
@@ -7960,6 +8332,7 @@ fn watch_kakao(
                             any_shown,
                             game_guard.is_paused(),
                             game_guard.mode(),
+                            sync_guard.is_enabled(),
                             toggle_chats,
                             solo_chat_on_notify,
                             minimize_to_tray,
@@ -8161,6 +8534,12 @@ fn watch_kakao(
                                 apply_dwm_no_anim_all(pid, disable_window_animations);
                             }
                         }
+                        IDM_TOGGLE_SYNC_GUARD => {
+                            let next = !sync_guard.is_enabled();
+                            sync_guard.set_enabled(next);
+                            save_config_bool_field(base_dir, "sync_guard_enabled", next);
+                            log_line(base_dir, &format!("Changed sync freeze auto-recovery guard -> {}", next));
+                        }
                         IDM_RELOAD_ICON => {
                             if let Some(ref mut ti) = tray_icon {
                                 let fresh = load_config(base_dir);
@@ -8217,9 +8596,9 @@ fn watch_kakao(
             last_guard_check = Instant::now();
             if game_guard.is_paused() {
                 // If user or a kakaotalk:// URL externally launched KakaoTalkUI while paused, re-attach seamlessly!
-                let ext = list_processes_by_name("kakaotalkui.exe");
-                if !ext.is_empty() {
-                    resume_kakao_from_pause!(true, Some(ext[0].0), "external_launch_while_paused");
+                let ext_pid = pid_watcher.poll_kakao_pids().first().copied();
+                if let Some(ep) = ext_pid {
+                    resume_kakao_from_pause!(true, Some(ep), "external_launch_while_paused");
                 } else {
                     let now_ms = unsafe { GetTickCount64() };
                     let sample = game_guard::probe_fullscreen_env(0, self_pid);
@@ -8406,19 +8785,18 @@ fn watch_kakao(
             .map(|h| unsafe { IsWindowVisible(h) == 0 || IsIconic(h) != 0 })
             .unwrap_or(false);
 
-        // Detect external 2nd KakaoTalkUI.exe launch (e.g. clicking a pinned Taskbar icon that still
-        // points to stock KakaoTalkUI.exe while main is hidden via Win32 SW_HIDE, where Qt6's native
-        // single-instance IPC silently no-ops because QWindowPrivate::visible is still true!).
+        // Detect external 2nd KakaoTalkUI.exe launch via zero-page-fault EnumProcesses diff!
+        // (e.g. clicking a pinned Taskbar icon pointing to stock KakaoTalkUI.exe while main is hidden)
         if watch_start.elapsed() >= Duration::from_secs(3)
             && hwnd_pid(unsafe { GetForegroundWindow() }) != pid
         {
-            let running_k = list_processes_by_name("kakaotalkui.exe");
-            seen_extra_kakao_pids.retain(|ep| running_k.iter().any(|(rp, _)| rp == ep));
+            let running_k = pid_watcher.poll_kakao_pids();
+            seen_extra_kakao_pids.retain(|ep| running_k.contains(ep));
             let mut new_extra: Option<DWORD> = None;
-            for (rp, _) in &running_k {
-                if *rp != pid && !seen_extra_kakao_pids.contains(rp) {
-                    seen_extra_kakao_pids.push(*rp);
-                    new_extra = Some(*rp);
+            for &rp in running_k {
+                if rp != pid && !seen_extra_kakao_pids.contains(&rp) {
+                    seen_extra_kakao_pids.push(rp);
+                    new_extra = Some(rp);
                 }
             }
             if let Some(extra_pid) = new_extra {
@@ -8613,6 +8991,69 @@ fn watch_kakao(
             }
         }
 
+        // Sync Freeze / Zombie LOCO Guardian evaluation:
+        // - 1s while a candidate toast is visible
+        // - 3s while an anomaly/transition timer is armed
+        // - 10s in calm steady-state (instant wake on NotifyRouteChange / NotifyAddrChange / Power / Unlock)
+        let sync_interval = if scan.loading_toast_hwnd.is_some() {
+            Duration::from_millis(1000)
+        } else if sync_guard.has_active_watch() {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(10)
+        };
+        if sync_check_urgent || last_sync_check.elapsed() >= sync_interval {
+            sync_check_urgent = false;
+            last_sync_check = Instant::now();
+            let now_ms = unsafe { GetTickCount64() };
+            let net = sync_guard::probe_network_env();
+            let tcp_sockets = sync_guard::probe_kakao_tcp(pid);
+            let fg_is_kakao = hwnd_pid(unsafe { GetForegroundWindow() }) == pid;
+            let sample = sync_guard::SyncSample {
+                kakao_uptime_ms: watch_start.elapsed().as_millis() as u64,
+                kakao_logged_in: logged_now,
+                kakao_call_active: game_guard::is_kakao_call_active(pid),
+                kakao_any_visible: scan.any_active_visible,
+                kakao_is_foreground: fg_is_kakao,
+                has_internet_route: net.has_internet_route,
+                best_if_index: net.best_if_index,
+                active_local_ips: net.active_local_ips,
+                tcp_sockets,
+                loading_toast_hwnd: scan.loading_toast_hwnd.map(|h| h as usize),
+            };
+            match sync_guard.step(now_ms, &sample) {
+                sync_guard::SyncAction::None => {}
+                sync_guard::SyncAction::ProbeToastText(toast_h) => {
+                    let is_loading = silent_send::probe_window_uia_texts_with_timeout(toast_h as HWND, 800)
+                        .map(|texts| texts.iter().any(|t| sync_guard::is_loading_toast_text(t)))
+                        .unwrap_or(false);
+                    sync_guard.on_toast_probe_result(toast_h, is_loading);
+                    if is_loading {
+                        log_line(
+                            base_dir,
+                            &format!("Sync guard detected persistent loading toast (hwnd=0x{:X}), monitoring for stall", toast_h),
+                        );
+                    }
+                }
+                sync_guard::SyncAction::RecoverKakao {
+                    reason,
+                    restore_visible,
+                    require_reachability,
+                } => {
+                    let reachable = !require_reachability || sync_guard::verify_kakao_server_reachable();
+                    if reachable {
+                        recover_kakao_from_sync_freeze!(restore_visible, reason);
+                        continue;
+                    } else {
+                        log_line(
+                            base_dir,
+                            &format!("Sync guard deferred recovery (reason={}): Kakao servers currently unreachable", reason),
+                        );
+                    }
+                }
+            }
+        }
+
         if cfg.idle_trim_enabled {
             if scan.any_active_visible {
                 hidden_since = None;
@@ -8670,6 +9111,7 @@ fn watch_kakao(
         hd.stop();
     }
     drop(tray_icon);
+    drop(net_watch);
     drop(reg_proto_watch);
     drop(reg_run_watch);
     for hk in idle_hooks {
@@ -8780,10 +9222,11 @@ fn run_doctor(self_exe: &Path, base_dir: &Path, kakao_exe: &Path, cfg: &Config) 
     let inapp = read_inapp_theme_setting().unwrap_or_else(|| "UNKNOWN".to_string());
     lines.push(format!("Theme      : talkSetting.db={} | WinDark={} | EffectiveDark={}", inapp, is_windows_dark_mode(), resolve_effective_dark_mode()));
     lines.push(format!(
-        "Config     : wv2_block={} | font={} | disable_df={} | cover={}({}) | tray={}(chats={}, start_hidden={}, solo_notify={}, min_tray={}, no_flash={}, hide_orig={}, hotkey={}, silent_send={}, heic_drop={}, no_anim={}) | game_guard={}({}s/{}s) | idle={}s/{}s | auto_hooks={} | mi_reserve={} | mi_pod={}",
+        "Config     : wv2_block={} | font={} | disable_df={} | cover={}({}) | tray={}(chats={}, start_hidden={}, solo_notify={}, min_tray={}, no_flash={}, hide_orig={}, hotkey={}, silent_send={}, heic_drop={}, no_anim={}) | game_guard={}({}s/{}s) | sync_guard={} | idle={}s/{}s | auto_hooks={} | mi_reserve={} | mi_pod={}",
         cfg.block_webview2, cfg.font_engine, cfg.disable_qml_distancefield, cfg.cover_bottom_banner, cfg.cover_mode,
         cfg.tray_icon_enabled, cfg.tray_toggle_chats, cfg.start_hidden, cfg.solo_chat_on_notify, cfg.minimize_to_tray, cfg.suppress_taskbar_flash, cfg.hide_original_tray, cfg.toggle_hotkey, cfg.silent_send_default, cfg.auto_convert_heic_drop, cfg.disable_window_animations,
         cfg.fullscreen_game_pause, cfg.fullscreen_pause_delay_sec, cfg.fullscreen_resume_delay_sec,
+        cfg.sync_guard_enabled,
         cfg.idle_trim_delay_sec, cfg.idle_trim_reapply_sec, cfg.auto_repair_hooks, cfg.mimalloc_arena_reserve, cfg.mimalloc_page_commit_on_demand
     ));
     let cur_quns = game_guard::query_user_notification_state();
@@ -8793,11 +9236,48 @@ fn run_doctor(self_exe: &Path, base_dir: &Path, kakao_exe: &Path, cfg: &Config) 
         game_guard::quns_name(cur_quns),
         game_guard::check_kakao_sees_fullscreen()
     ));
+    let net_diag = sync_guard::probe_network_env();
     lines.push(format!(
         "HEIF Codec : {}",
         if heic_drop::probe_heif_decoder_available() { "OK (Microsoft HEIF WIC Decoder)" } else { "MISSING (install HEIF Image Extension)" }
     ));
     let running = list_processes_by_name("kakaotalkui.exe");
+    let loco_desc = if let Some(&(kpid, _)) = running.first() {
+        let eps = sync_guard::probe_kakao_tcp(kpid);
+        let loco_eps: Vec<String> = eps
+            .iter()
+            .filter(|e| e.remote_port == 995)
+            .map(|e| {
+                let live = net_diag.active_local_ips.contains(&e.local_addr);
+                format!(
+                    "{}:{}->{}:995({})",
+                    sync_guard::format_ipv4(e.local_addr),
+                    e.local_port,
+                    sync_guard::format_ipv4(e.remote_addr),
+                    if live { "OK" } else { "DEAD_IP!" }
+                )
+            })
+            .collect();
+        if loco_eps.is_empty() {
+            format!("none (443_estab={})", eps.len())
+        } else {
+            loco_eps.join(", ")
+        }
+    } else {
+        "not_running".to_string()
+    };
+    lines.push(format!(
+        "Sync Guard : enabled={} | route_if={} ({}) | loco={} | dual_nic={}",
+        cfg.sync_guard_enabled,
+        net_diag.best_if_index,
+        if net_diag.best_if_desc.is_empty() { "NONE" } else { &net_diag.best_if_desc },
+        loco_desc,
+        if net_diag.dual_nic_conflict {
+            format!("WARN ({})", net_diag.dual_nic_summary)
+        } else {
+            "OK (single primary)".to_string()
+        }
+    ));
     lines.push(format!("Running    : KakaoTalkUI count={}", running.len()));
 
     let report = lines.join("\n") + "\n";
@@ -9306,5 +9786,16 @@ mod tests {
         assert!(!is_kakao_shortcut_target(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
         assert!(is_kakaolight_shortcut_target(r"C:\Users\u\AppData\Local\KakaoLight\KakaoLight.exe"));
         assert!(!is_kakaolight_shortcut_target(r"C:\Program Files (x86)\Kakao\KakaoTalk\bin\KakaoTalkUI.exe"));
+    }
+
+    #[test]
+    fn test_fast_pid_watcher_smoke_and_sync_guard_default() {
+        assert!(Config::default().sync_guard_enabled);
+        let mut w = FastPidWatcher::new();
+        let p1 = w.poll_kakao_pids().to_vec();
+        let p2 = w.poll_kakao_pids().to_vec();
+        assert_eq!(p1, p2);
+        assert!(w.initialized);
+        assert!(!w.known_pids.is_empty());
     }
 }

@@ -41,6 +41,7 @@
   "fullscreen_game_pause": "auto",
   "fullscreen_pause_delay_sec": 4,
   "fullscreen_resume_delay_sec": 3,
+  "sync_guard_enabled": true,
   "idle_trim_enabled": true,
   "idle_trim_delay_sec": 45,
   "idle_trim_reapply_sec": 600,

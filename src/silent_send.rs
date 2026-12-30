@@ -1599,6 +1599,42 @@ impl SilentSendHandle {
     }
 }
 
+/// One-shot bounded UIA text reader for tiny popup/toast windows (e.g. stuck loading toast).
+/// Runs on a short-lived MTA worker thread with a hard timeout so a genuinely hung target
+/// window can NEVER block the watcher main thread.
+pub(crate) fn probe_window_uia_texts_with_timeout(hwnd: HWND, timeout_ms: u64) -> Option<Vec<String>> {
+    let hwnd_val = hwnd as usize;
+    if hwnd_val == 0 {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    let _ = thread::Builder::new()
+        .name("kl_uia_probe".to_string())
+        .spawn(move || {
+            let hr_init = unsafe { crate::CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
+            let mut texts = Vec::new();
+            if hr_init == 0 || hr_init == 1 {
+                if let Some(uia) = UiaClient::create() {
+                    if let Some(root) = uia.element_from_handle(hwnd_val as HWND) {
+                        let root_name = root.name();
+                        if !root_name.trim().is_empty() {
+                            texts.push(root_name);
+                        }
+                        for el in uia.find_all(&root, TREE_SCOPE_DESCENDANTS).into_iter().take(24) {
+                            let n = el.name();
+                            if !n.trim().is_empty() {
+                                texts.push(n);
+                            }
+                        }
+                    }
+                }
+                unsafe { crate::CoUninitialize(); }
+            }
+            let _ = tx.send(texts);
+        });
+    rx.recv_timeout(Duration::from_millis(timeout_ms)).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
